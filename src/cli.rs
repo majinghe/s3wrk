@@ -82,6 +82,8 @@ pub struct Invocation {
     pub prepare_first: bool,
     /// Skip post-run deletion. `prepare` never deletes, even when this is false.
     pub noclear: bool,
+    /// Parallel cleanup requests. Ignored when this run does not delete.
+    pub cleanup_concurrency: usize,
 }
 
 impl Invocation {
@@ -193,6 +195,10 @@ struct Common {
     /// Leave objects in place after put or get. prepare never deletes its set.
     #[arg(long)]
     noclear: bool,
+    /// Parallel ListObjects and DeleteObjects calls after put or get.
+    /// The benchmark summary is printed before this work starts.
+    #[arg(long, default_value_t = DEFAULT_CLEANUP_CONCURRENCY)]
+    cleanup_concurrency: usize,
 }
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
@@ -229,6 +235,9 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
     if let Some(0) = common.objects {
         return Err("--objects must be at least 1".into());
     }
+    if common.cleanup_concurrency == 0 || common.cleanup_concurrency > 512 {
+        return Err("--cleanup-concurrency must be from 1 to 512".into());
+    }
     if op == Op::Prepare && duration.is_some() {
         return Err("prepare is not timed; omit --duration".into());
     }
@@ -260,6 +269,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         prefix: common.prefix,
         prepare_first,
         noclear: common.noclear,
+        cleanup_concurrency: common.cleanup_concurrency,
     })
 }
 
@@ -372,6 +382,9 @@ fn required_secret(flag: Option<String>, env_vars: &[&str], name: &str) -> Resul
 
 /// Default bucket when `--bucket` and `S3WRK_BUCKET` are both absent.
 pub const DEFAULT_BUCKET: &str = "s3wrk-rustfs-bench";
+
+/// In-flight ListObjects and DeleteObjects requests after a measured run.
+pub const DEFAULT_CLEANUP_CONCURRENCY: usize = 32;
 
 /// Working-set size for `prepare` and `get` when `--objects` is omitted.
 /// `put` does not use this unless the flag is passed.
@@ -589,6 +602,8 @@ mod tests {
         assert_eq!(inv.concurrent, 1);
         assert!(!inv.noclear);
         assert!(inv.clears_objects());
+        assert_eq!(inv.cleanup_concurrency, DEFAULT_CLEANUP_CONCURRENCY);
+        assert_eq!(DEFAULT_CLEANUP_CONCURRENCY, 32);
     }
 
     #[test]
@@ -763,6 +778,7 @@ mod tests {
         ]);
         assert!(put.noclear);
         assert!(!put.clears_objects());
+        assert_eq!(put.cleanup_concurrency, 32);
 
         let get = parse(&[
             "s3wrk",
@@ -804,5 +820,46 @@ mod tests {
         assert_eq!(prepare.op, Op::Prepare);
         assert!(!prepare.noclear);
         assert!(!prepare.clears_objects());
+
+        let tuned = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+            "--cleanup-concurrency",
+            "8",
+            "--noclear",
+        ]);
+        assert_eq!(tuned.cleanup_concurrency, 8);
+        assert!(!tuned.clears_objects());
+
+        let err = from_args([
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--cleanup-concurrency",
+            "0",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--cleanup-concurrency"), "{err}");
     }
 }

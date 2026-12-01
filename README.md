@@ -55,7 +55,7 @@ ulimit -l unlimited
 
 `cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket. The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails.
 
-`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including the default bucket, the 3000 `--objects` default, and `--noclear`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, reply-header handling, and the summary.
+`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including the default bucket, the 3000 `--objects` default, `--noclear`, and `--cleanup-concurrency`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup, reply-header handling, and the summary.
 
 Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
 
@@ -65,7 +65,9 @@ Credentials may be passed as flags or as `S3WRK_ACCESS_KEY` / `AWS_ACCESS_KEY_ID
 
 `--bucket` defaults to `s3wrk-rustfs-bench`. `S3WRK_BUCKET` is used when the flag is omitted. Before `put`, `get`, or `prepare`, s3wrk sends a signed path-style `PUT /<bucket>` (CreateBucket) to the first host. That call is ordinary HTTP: it does not carry NIXL headers. HTTP 200 (any 2xx) and HTTP 409 `BucketAlreadyOwnedByYou` or `BucketAlreadyExists` are success. Any other response stops the run before benchmark traffic.
 
-After `put` or `get` finishes, s3wrk lists `{prefix}/{size}/` with ListObjectsV2 and deletes those keys in batches of up to 1000 (`POST /<bucket>?delete`, with `Content-MD5` and the SHA-256 payload hash). A failed batch falls back to one `DELETE` per key. Cleanup still runs when some operations failed. It is not included in the measured duration, throughput, or latency. A line on stderr reports the count (`s3wrk: cleaned N objects from s3wrk-rustfs-bench/s3wrk/...`), so `--json` on stdout stays valid JSON. `--noclear` leaves the objects in place. A cleanup error is printed to stderr and does not change the benchmark exit code.
+After `put` or `get` finishes, s3wrk deletes the keys that run created or read, in batches of 1000 (`POST /<bucket>?delete` with `Quiet=true`, `Content-MD5`, and the SHA-256 payload hash). Those deletes run in parallel, default `--cleanup-concurrency` 32, spread across every `--host`, and reuse the HTTP connection pool. A short ListObjectsV2 probe runs at the same time and, when older keys share `{prefix}/{size}/`, lists them in 1000-key shards instead of one continuation chain. Transient HTTP statuses and per-key codes (`SlowDown`, `InternalError`, and the other 5xx/429 cases) are retried. Permanent `DeleteObjects` errors are counted and a sample is printed; they are not dropped. Cleanup still runs when some benchmark operations failed. It is not included in the measured duration, throughput, or latency.
+
+The benchmark summary is printed and flushed **before** cleanup starts, so a long delete does not hide the result. `--json` writes only that summary to stdout (one JSON document, no cleanup fields). Cleanup lines go to stderr afterward, for example `s3wrk: cleaned N objects from s3wrk-rustfs-bench/s3wrk/4096/ in 12.4s (0 failed)`. The process exits after cleanup. `--noclear` leaves the objects in place. A cleanup failure does not change the benchmark exit code.
 
 `prepare` never deletes the working set it writes. `get --prepare` deletes that set after the timed GET, unless `--noclear` is set. A standalone `get` also deletes the keys it read, so pass `--noclear` when a later run must see the same objects.
 
@@ -126,7 +128,7 @@ COMMON=(
 
 Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count. Post-run cleanup deletes that `{prefix}/{size}/` prefix, not the whole bucket.
 
-`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON. `--noclear` skips the deletion after `put` and `get`. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
+`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
 A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under `{prefix}/{size}/` after `put` and `get`. Do not point s3wrk at a bucket whose other keys share that prefix, unless `--noclear` is set.
 

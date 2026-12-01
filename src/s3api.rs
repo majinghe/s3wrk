@@ -3,11 +3,14 @@
 //! These are ordinary signed HTTP calls. They do not carry NIXL headers, and
 //! they run outside the measured RDMA interval.
 
-use crate::cli::{object_prefix, Endpoint, Invocation};
+use crate::cli::{object_key, object_prefix, Endpoint, Invocation, Op};
 use crate::sigv4::{self, SignInput};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use md5::{Digest, Md5};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 
 /// S3 DeleteObjects accepts at most 1000 keys per request. List pages use the
 /// same cap so one page is one batch.
@@ -39,10 +42,26 @@ pub struct DeleteObjectsParsed {
     pub errors: Vec<DeleteError>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupReport {
     pub deleted: u64,
     pub failed: u64,
+    /// A short sample. `failed` is the full count.
+    pub errors: Vec<DeleteError>,
+}
+
+/// How many keys this run created or read. `put` uses the issued index range
+/// (capped when `--objects` was passed). `get` uses the working-set size.
+/// `prepare` does not delete.
+pub fn known_key_count(op: Op, objects: Option<u64>, issued: u64) -> u64 {
+    match op {
+        Op::Prepare => 0,
+        Op::Get => objects.unwrap_or(0),
+        Op::Put => match objects {
+            Some(limit) => issued.min(limit),
+            None => issued,
+        },
+    }
 }
 
 /// `PUT /bucket`. 200 (any 2xx) and 409 BucketAlreadyOwnedByYou /
@@ -97,13 +116,21 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListPage, String> {
 }
 
 pub fn delete_objects_xml<S: AsRef<str>>(keys: &[S]) -> String {
+    delete_objects_body(keys, false)
+}
+
+pub fn delete_objects_body<S: AsRef<str>>(keys: &[S], quiet: bool) -> String {
     let mut body = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Delete>"#);
     for key in keys {
         body.push_str("<Object><Key>");
         body.push_str(&xml_escape(key.as_ref()));
         body.push_str("</Key></Object>");
     }
-    body.push_str("<Quiet>false</Quiet></Delete>");
+    body.push_str(if quiet {
+        "<Quiet>true</Quiet></Delete>"
+    } else {
+        "<Quiet>false</Quiet></Delete>"
+    });
     body
 }
 
@@ -180,6 +207,129 @@ pub fn interpret_delete_response(
     Ok((deleted, retry.into_iter().map(str::to_string).collect()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuietSplit {
+    pub deleted: u64,
+    pub retry: Vec<String>,
+    pub permanent: Vec<DeleteError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IoError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for IoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(message) | Self::Fatal(message) => f.write_str(message),
+        }
+    }
+}
+
+pub fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+pub fn is_transient_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "InternalError"
+            | "ServiceUnavailable"
+            | "SlowDown"
+            | "RequestTimeout"
+            | "RequestTimeTooSkewed"
+            | "OperationAborted"
+            | "Busy"
+    )
+}
+
+pub fn is_already_gone(code: &str) -> bool {
+    matches!(code, "NoSuchKey" | "NoSuchVersion")
+}
+
+/// Quiet DeleteObjects: keys that are not listed as errors were removed.
+/// An empty 2xx body is success. Transient per-key codes are returned in
+/// `retry`; the rest are permanent.
+pub fn interpret_quiet_delete(
+    keys: &[String],
+    status: u16,
+    body: &str,
+) -> Result<QuietSplit, IoError> {
+    if is_transient_status(status) {
+        return Err(IoError::Transient(s3_error_summary(status, body)));
+    }
+    if !(200..300).contains(&status) {
+        return Err(IoError::Fatal(s3_error_summary(status, body)));
+    }
+    if body.trim().is_empty() {
+        return Ok(QuietSplit {
+            deleted: keys.len() as u64,
+            retry: Vec::new(),
+            permanent: Vec::new(),
+        });
+    }
+    let parsed = parse_delete_objects(body).map_err(IoError::Fatal)?;
+    let mut retry = Vec::new();
+    let mut permanent = Vec::new();
+    for err in parsed.errors {
+        if err.key.is_empty() {
+            return Err(IoError::Fatal(format!(
+                "DeleteObjects error without a key: {} {}",
+                err.code, err.message
+            )));
+        }
+        if is_already_gone(&err.code) {
+            continue;
+        } else if is_transient_error_code(&err.code) {
+            retry.push(err.key);
+        } else {
+            permanent.push(err);
+        }
+    }
+    let bad: HashSet<&str> = retry
+        .iter()
+        .map(String::as_str)
+        .chain(permanent.iter().map(|err| err.key.as_str()))
+        .collect();
+    let deleted = keys
+        .iter()
+        .filter(|key| !bad.contains(key.as_str()))
+        .count() as u64;
+    Ok(QuietSplit {
+        deleted,
+        retry,
+        permanent,
+    })
+}
+
+/// Index encoded into `{prefix}/{size}/{index:016}`, if this key is one of ours.
+pub fn parse_index(base: &str, key: &str) -> Option<u64> {
+    let rest = key.strip_prefix(base)?;
+    if rest.len() != 16 || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// List prefixes covering `[start, end)` in blocks of 1000 keys. Each prefix
+/// is the shared leading digits of that block, so the blocks can be listed
+/// at the same time instead of one continuation chain.
+pub fn list_shard_prefixes(base: &str, start: u64, end: u64) -> Vec<String> {
+    if end <= start {
+        return Vec::new();
+    }
+    let mut shards = Vec::new();
+    let mut cursor = start / DELETE_BATCH_MAX as u64 * DELETE_BATCH_MAX as u64;
+    while cursor < end {
+        let index = format!("{cursor:016}");
+        shards.push(format!("{base}{}", &index[..13]));
+        cursor += DELETE_BATCH_MAX as u64;
+    }
+    shards
+}
+
 pub fn content_md5_base64(body: &[u8]) -> String {
     STANDARD.encode(Md5::digest(body))
 }
@@ -250,74 +400,562 @@ pub async fn ensure_bucket(
     })
 }
 
-/// List `{prefix}/{size}/` and delete every key, in batches of 1000.
+const CLEANUP_ATTEMPTS: u32 = 5;
+
+trait CleanupTransport: Send + Sync {
+    fn list_page<'a>(
+        &'a self,
+        endpoint: usize,
+        prefix: &'a str,
+        token: Option<String>,
+        start_after: Option<String>,
+        max_keys: u32,
+    ) -> impl std::future::Future<Output = Result<ListPage, IoError>> + Send + 'a;
+
+    fn delete_batch<'a>(
+        &'a self,
+        endpoint: usize,
+        keys: Vec<String>,
+    ) -> impl std::future::Future<Output = Result<QuietSplit, IoError>> + Send + 'a;
+}
+
+/// Delete the run's keys in parallel, and list any older keys under the same
+/// prefix in shards so pagination is not one long chain.
 pub async fn clear_run(
     client: &reqwest::Client,
     invocation: &Invocation,
+    known_keys: u64,
 ) -> Result<CleanupReport, String> {
-    let endpoint = invocation.endpoints.first().ok_or("no host for cleanup")?;
-    let prefix = object_prefix(&invocation.prefix, invocation.object_size);
-    let mut continuation: Option<String> = None;
-    let mut deleted = 0u64;
-    let mut failed = 0u64;
-    let mut logged = 0usize;
-    loop {
-        let page = list_page(
-            client,
-            endpoint,
-            invocation,
-            &prefix,
-            continuation.as_deref(),
+    if invocation.endpoints.is_empty() {
+        return Err("no host for cleanup".into());
+    }
+    let http = Arc::new(HttpCleanup {
+        client: client.clone(),
+        invocation: invocation.clone(),
+    });
+    let base = object_prefix(&invocation.prefix, invocation.object_size);
+    // Delete the keys this run created while the listing probe looks for
+    // older objects under the same prefix. The probe is a short binary
+    // search; the deletes are the bulk of the work and should not wait for it.
+    let probe = {
+        let http = Arc::clone(&http);
+        let base = base.clone();
+        let prefix = invocation.prefix.clone();
+        let object_size = invocation.object_size;
+        async move { highest_index(http.as_ref(), &base, &prefix, object_size).await }
+    };
+    let (probed, mut report) = if known_keys == 0 {
+        (
+            probe.await,
+            CleanupReport {
+                deleted: 0,
+                failed: 0,
+                errors: Vec::new(),
+            },
         )
-        .await?;
-        if page.keys.is_empty() {
-            if page.truncated {
-                return Err(format!(
-                    "list {}/{} was truncated but returned no keys",
-                    invocation.bucket, prefix
-                ));
+    } else {
+        let delete_known = run_pipeline(
+            Arc::clone(&http),
+            invocation.endpoints.len(),
+            invocation.cleanup_concurrency,
+            Vec::new(),
+            known_keys,
+            &invocation.prefix,
+            invocation.object_size,
+        );
+        tokio::join!(probe, delete_known)
+    };
+    let probed = match probed {
+        Ok(upper) => upper,
+        Err(err) => {
+            if known_keys == 0 {
+                return Err(format!("list {}: {err}", invocation.bucket));
             }
+            push_error(
+                &mut report.errors,
+                DeleteError {
+                    key: base.clone(),
+                    code: "ListFailed".into(),
+                    message: err.to_string(),
+                },
+            );
+            report.failed += 1;
+            return Ok(report);
+        }
+    };
+    let upper = probed.max(known_keys);
+    let shards = list_shard_prefixes(&base, known_keys, upper);
+    if !shards.is_empty() {
+        let extra = run_pipeline(
+            Arc::clone(&http),
+            invocation.endpoints.len(),
+            invocation.cleanup_concurrency,
+            shards,
+            0,
+            &invocation.prefix,
+            invocation.object_size,
+        )
+        .await;
+        report.deleted += extra.deleted;
+        report.failed += extra.failed;
+        for err in extra.errors {
+            push_error(&mut report.errors, err);
+        }
+    }
+    // Anything past the numeric range (or a non-index key sorted first) is
+    // paged with the delete workers still in parallel.
+    if let Some(extra) = stray_prefix(
+        http.as_ref(),
+        &base,
+        &invocation.prefix,
+        invocation.object_size,
+        upper,
+    )
+    .await
+    .map_err(|err| err.to_string())?
+    {
+        let extra_report = run_pipeline(
+            http,
+            invocation.endpoints.len(),
+            invocation.cleanup_concurrency,
+            vec![extra],
+            0,
+            &invocation.prefix,
+            invocation.object_size,
+        )
+        .await;
+        report.deleted += extra_report.deleted;
+        report.failed += extra_report.failed;
+        for err in extra_report.errors {
+            push_error(&mut report.errors, err);
+        }
+    }
+    Ok(report)
+}
+
+struct HttpCleanup {
+    client: reqwest::Client,
+    invocation: Invocation,
+}
+
+impl CleanupTransport for HttpCleanup {
+    async fn list_page(
+        &self,
+        endpoint: usize,
+        prefix: &str,
+        token: Option<String>,
+        start_after: Option<String>,
+        max_keys: u32,
+    ) -> Result<ListPage, IoError> {
+        let endpoint = &self.invocation.endpoints[endpoint % self.invocation.endpoints.len()];
+        match list_page_http(
+            &self.client,
+            endpoint,
+            &self.invocation,
+            prefix,
+            token.as_deref(),
+            start_after.as_deref(),
+            max_keys,
+        )
+        .await
+        {
+            Ok(page) => Ok(page),
+            Err(err) if err.starts_with("transient ") => Err(IoError::Transient(err)),
+            Err(err) => Err(IoError::Fatal(err)),
+        }
+    }
+
+    async fn delete_batch(
+        &self,
+        endpoint: usize,
+        keys: Vec<String>,
+    ) -> Result<QuietSplit, IoError> {
+        let endpoint = &self.invocation.endpoints[endpoint % self.invocation.endpoints.len()];
+        let xml = delete_objects_body(&keys, true);
+        let body = xml.into_bytes();
+        let headers = vec![
+            ("content-length".to_string(), body.len().to_string()),
+            ("content-md5".to_string(), content_md5_base64(&body)),
+            ("content-type".to_string(), "application/xml".to_string()),
+        ];
+        let query = [("delete", "")];
+        let uri = bucket_uri(&self.invocation.bucket);
+        let response = match send_signed(
+            &self.client,
+            endpoint,
+            &self.invocation,
+            "POST",
+            &uri,
+            &query,
+            &body,
+            &headers,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(err) => return Err(IoError::Transient(err)),
+        };
+        interpret_quiet_delete(&keys, response.status, &response.body)
+    }
+}
+
+async fn highest_index(
+    ops: &impl CleanupTransport,
+    base: &str,
+    prefix: &str,
+    object_size: u64,
+) -> Result<u64, IoError> {
+    let Some(mut lo) = next_index(ops, base, prefix, object_size, None).await? else {
+        return Ok(0);
+    };
+    let mut hi = lo;
+    for _ in 0..48 {
+        let jump = hi.saturating_mul(2).saturating_add(1);
+        if jump <= hi {
             break;
         }
-        for batch in page.keys.chunks(DELETE_BATCH_MAX) {
-            let retry = match delete_batch(client, endpoint, invocation, batch).await {
-                Ok((n, retry)) => {
-                    deleted += n;
-                    retry
+        match next_index(ops, base, prefix, object_size, Some(jump)).await? {
+            Some(found) => {
+                lo = found;
+                hi = found;
+            }
+            None => {
+                hi = jump;
+                break;
+            }
+        }
+    }
+    // `lo` exists. Nothing with an index greater than `hi` exists, and `hi`
+    // itself might. Bias toward the high half so the last key is not dropped.
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        match next_index(ops, base, prefix, object_size, Some(mid - 1)).await? {
+            Some(found) => lo = found.max(lo),
+            None => hi = mid - 1,
+        }
+    }
+    Ok(lo + 1)
+}
+
+async fn next_index(
+    ops: &impl CleanupTransport,
+    base: &str,
+    prefix: &str,
+    object_size: u64,
+    after: Option<u64>,
+) -> Result<Option<u64>, IoError> {
+    let start_after = after.map(|index| object_key(prefix, object_size, index));
+    let page = list_retry(ops, 0, base, None, start_after, 1).await?;
+    let Some(key) = page.keys.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(parse_index(base, &key))
+}
+
+async fn stray_prefix(
+    ops: &impl CleanupTransport,
+    base: &str,
+    prefix: &str,
+    object_size: u64,
+    upper: u64,
+) -> Result<Option<String>, IoError> {
+    let start_after = if upper == 0 {
+        None
+    } else {
+        Some(object_key(prefix, object_size, upper - 1))
+    };
+    let page = list_retry(ops, 0, base, None, start_after, 1).await?;
+    if page.keys.is_empty() {
+        Ok(None)
+    } else {
+        // Page the whole prefix. Numeric keys already removed come back as
+        // successful no-op deletes; this only runs when something is past
+        // the range we already covered, or the prefix is not our index layout.
+        Ok(Some(base.to_string()))
+    }
+}
+
+async fn list_retry(
+    ops: &impl CleanupTransport,
+    endpoint: usize,
+    prefix: &str,
+    token: Option<String>,
+    start_after: Option<String>,
+    max_keys: u32,
+) -> Result<ListPage, IoError> {
+    let mut attempt = 0u32;
+    loop {
+        match ops
+            .list_page(
+                endpoint,
+                prefix,
+                token.clone(),
+                start_after.clone(),
+                max_keys,
+            )
+            .await
+        {
+            Ok(page) => return Ok(page),
+            Err(IoError::Fatal(err)) => return Err(IoError::Fatal(err)),
+            Err(IoError::Transient(err)) => {
+                if attempt + 1 >= CLEANUP_ATTEMPTS {
+                    return Err(IoError::Transient(err));
                 }
-                Err(err) => {
-                    note_failure(&mut logged, &prefix, &err);
-                    batch.to_vec()
+                tokio::time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn run_pipeline<T>(
+    ops: Arc<T>,
+    endpoints: usize,
+    concurrency: usize,
+    list_prefixes: Vec<String>,
+    direct_count: u64,
+    prefix: &str,
+    object_size: u64,
+) -> CleanupReport
+where
+    T: CleanupTransport + 'static,
+{
+    let concurrency = concurrency.max(1);
+    let endpoints = endpoints.max(1);
+    let (tx, rx) = mpsc::channel::<Vec<String>>(concurrency);
+    let rx = Arc::new(AsyncMutex::new(rx));
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let deleted = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let errors = Arc::new(AsyncMutex::new(Vec::<DeleteError>::new()));
+    let endpoint_cursor = Arc::new(AtomicUsize::new(0));
+
+    let mut workers = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let rx = Arc::clone(&rx);
+        let sem = Arc::clone(&sem);
+        let deleted = Arc::clone(&deleted);
+        let failed = Arc::clone(&failed);
+        let errors = Arc::clone(&errors);
+        let endpoint_cursor = Arc::clone(&endpoint_cursor);
+        let ops = Arc::clone(&ops);
+        workers.push(tokio::spawn(async move {
+            loop {
+                let batch = {
+                    let mut guard = rx.lock().await;
+                    guard.recv().await
+                };
+                let Some(batch) = batch else { break };
+                delete_with_retry(
+                    ops.as_ref(),
+                    &sem,
+                    &endpoint_cursor,
+                    endpoints,
+                    batch,
+                    &deleted,
+                    &failed,
+                    &errors,
+                )
+                .await;
+            }
+        }));
+    }
+
+    let mut producers = Vec::new();
+    {
+        let tx = tx.clone();
+        let prefix = prefix.to_string();
+        producers.push(tokio::spawn(async move {
+            let mut start = 0u64;
+            while start < direct_count {
+                let end = (start + DELETE_BATCH_MAX as u64).min(direct_count);
+                let batch: Vec<String> = (start..end)
+                    .map(|index| object_key(&prefix, object_size, index))
+                    .collect();
+                if tx.send(batch).await.is_err() {
+                    break;
                 }
-            };
-            for key in &retry {
-                match delete_one(client, endpoint, invocation, key).await {
-                    Ok(()) => deleted += 1,
-                    Err(err) => {
-                        failed += 1;
-                        note_failure(&mut logged, key, &err);
+                start = end;
+            }
+        }));
+    }
+    if !list_prefixes.is_empty() {
+        let queue = Arc::new(AsyncMutex::new(list_prefixes.into_iter()));
+        let listers = concurrency.min(queue.lock().await.len()).max(1);
+        for _ in 0..listers {
+            let queue = Arc::clone(&queue);
+            let tx = tx.clone();
+            let sem = Arc::clone(&sem);
+            let endpoint_cursor = Arc::clone(&endpoint_cursor);
+            let ops = Arc::clone(&ops);
+            let errors = Arc::clone(&errors);
+            let failed = Arc::clone(&failed);
+            producers.push(tokio::spawn(async move {
+                loop {
+                    let prefix = {
+                        let mut guard = queue.lock().await;
+                        guard.next()
+                    };
+                    let Some(prefix) = prefix else { break };
+                    let mut token = None;
+                    loop {
+                        let endpoint = endpoint_cursor.fetch_add(1, Ordering::Relaxed) % endpoints;
+                        let page = {
+                            let permit = sem.acquire().await;
+                            let page = list_retry(
+                                ops.as_ref(),
+                                endpoint,
+                                &prefix,
+                                token.clone(),
+                                None,
+                                DELETE_BATCH_MAX as u32,
+                            )
+                            .await;
+                            drop(permit);
+                            page
+                        };
+                        let page = match page {
+                            Ok(page) => page,
+                            Err(err) => {
+                                let mut guard = errors.lock().await;
+                                push_error(
+                                    &mut guard,
+                                    DeleteError {
+                                        key: prefix.clone(),
+                                        code: "ListFailed".into(),
+                                        message: err.to_string(),
+                                    },
+                                );
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+                        if page.truncated && page.keys.is_empty() {
+                            let mut guard = errors.lock().await;
+                            push_error(
+                                &mut guard,
+                                DeleteError {
+                                    key: prefix.clone(),
+                                    code: "ListFailed".into(),
+                                    message: "truncated page returned no keys".into(),
+                                },
+                            );
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        for chunk in page.keys.chunks(DELETE_BATCH_MAX) {
+                            if tx.send(chunk.to_vec()).await.is_err() {
+                                return;
+                            }
+                        }
+                        if !page.truncated {
+                            break;
+                        }
+                        let Some(next) = page.continuation_token.clone() else {
+                            break;
+                        };
+                        if token.as_ref() == Some(&next) {
+                            break;
+                        }
+                        token = Some(next);
                     }
                 }
-            }
+            }));
         }
-        if !page.truncated {
-            break;
-        }
-        let next = page.continuation_token.clone().ok_or_else(|| {
-            format!(
-                "list {}/{} was truncated without NextContinuationToken",
-                invocation.bucket, prefix
-            )
-        })?;
-        if continuation.as_deref() == Some(next.as_str()) {
-            return Err(format!(
-                "list {}/{} continuation token did not advance",
-                invocation.bucket, prefix
-            ));
-        }
-        continuation = Some(next);
     }
-    Ok(CleanupReport { deleted, failed })
+    drop(tx);
+    for producer in producers {
+        let _ = producer.await;
+    }
+    for worker in workers {
+        let _ = worker.await;
+    }
+    let errors = errors.lock().await.clone();
+    CleanupReport {
+        deleted: deleted.load(Ordering::Relaxed),
+        failed: failed.load(Ordering::Relaxed),
+        errors,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delete_with_retry(
+    ops: &impl CleanupTransport,
+    sem: &Semaphore,
+    endpoint_cursor: &AtomicUsize,
+    endpoints: usize,
+    keys: Vec<String>,
+    deleted: &AtomicU64,
+    failed: &AtomicU64,
+    errors: &AsyncMutex<Vec<DeleteError>>,
+) {
+    let mut pending = keys;
+    let mut attempt = 0u32;
+    while !pending.is_empty() && attempt < CLEANUP_ATTEMPTS {
+        let endpoint = endpoint_cursor.fetch_add(1, Ordering::Relaxed) % endpoints;
+        let outcome = {
+            let permit = sem.acquire().await;
+            let outcome = ops.delete_batch(endpoint, pending.clone()).await;
+            drop(permit);
+            outcome
+        };
+        match outcome {
+            Ok(split) => {
+                deleted.fetch_add(split.deleted, Ordering::Relaxed);
+                if !split.permanent.is_empty() {
+                    failed.fetch_add(split.permanent.len() as u64, Ordering::Relaxed);
+                    let mut guard = errors.lock().await;
+                    for err in split.permanent {
+                        push_error(&mut guard, err);
+                    }
+                }
+                pending = split.retry;
+            }
+            Err(IoError::Fatal(message)) => {
+                failed.fetch_add(pending.len() as u64, Ordering::Relaxed);
+                let mut guard = errors.lock().await;
+                push_error(
+                    &mut guard,
+                    DeleteError {
+                        key: pending.first().cloned().unwrap_or_default(),
+                        code: "DeleteFailed".into(),
+                        message,
+                    },
+                );
+                pending.clear();
+            }
+            Err(IoError::Transient(_)) => {}
+        }
+        if !pending.is_empty() {
+            tokio::time::sleep(backoff(attempt)).await;
+            attempt += 1;
+        }
+    }
+    if !pending.is_empty() {
+        failed.fetch_add(pending.len() as u64, Ordering::Relaxed);
+        let mut guard = errors.lock().await;
+        push_error(
+            &mut guard,
+            DeleteError {
+                key: pending.first().cloned().unwrap_or_default(),
+                code: "DeleteFailed".into(),
+                message: format!(
+                    "{} keys still failed after {CLEANUP_ATTEMPTS} attempts",
+                    pending.len()
+                ),
+            },
+        );
+    }
+}
+
+fn backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(20 * (1 << attempt.min(5)))
+}
+
+fn push_error(errors: &mut Vec<DeleteError>, err: DeleteError) {
+    if errors.len() < 8 {
+        errors.push(err);
+    }
 }
 
 fn create_bucket_body(region: &str) -> Vec<u8> {
@@ -338,14 +976,16 @@ struct RawResponse {
     body: String,
 }
 
-async fn list_page(
+async fn list_page_http(
     client: &reqwest::Client,
     endpoint: &Endpoint,
     invocation: &Invocation,
     prefix: &str,
     token: Option<&str>,
+    start_after: Option<&str>,
+    max_keys: u32,
 ) -> Result<ListPage, String> {
-    let max_keys = DELETE_BATCH_MAX.to_string();
+    let max_keys = max_keys.to_string();
     let mut owned = vec![
         ("list-type".to_string(), "2".to_string()),
         ("max-keys".to_string(), max_keys),
@@ -354,60 +994,32 @@ async fn list_page(
     if let Some(token) = token {
         owned.push(("continuation-token".to_string(), token.to_string()));
     }
+    if let Some(start_after) = start_after {
+        owned.push(("start-after".to_string(), start_after.to_string()));
+    }
     let query: Vec<(&str, &str)> = owned
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let uri = bucket_uri(&invocation.bucket);
-    let response = send_signed(client, endpoint, invocation, "GET", &uri, &query, b"", &[]).await?;
+    let response = send_signed(client, endpoint, invocation, "GET", &uri, &query, b"", &[])
+        .await
+        .map_err(|err| format!("transient {err}"))?;
     if response.status != 200 {
-        return Err(format!(
+        let summary = format!(
             "list {}/{} on {}: {}",
             invocation.bucket,
             prefix,
             endpoint.origin(),
             s3_error_summary(response.status, &response.body)
-        ));
+        );
+        if is_transient_status(response.status) {
+            return Err(format!("transient {summary}"));
+        }
+        return Err(summary);
     }
     parse_list_objects_v2(&response.body)
         .map_err(|err| format!("list {}/{}: {err}", invocation.bucket, prefix))
-}
-
-async fn delete_batch(
-    client: &reqwest::Client,
-    endpoint: &Endpoint,
-    invocation: &Invocation,
-    keys: &[String],
-) -> Result<(u64, Vec<String>), String> {
-    let xml = delete_objects_xml(keys);
-    let body = xml.into_bytes();
-    let headers = vec![
-        ("content-length".to_string(), body.len().to_string()),
-        ("content-md5".to_string(), content_md5_base64(&body)),
-        ("content-type".to_string(), "application/xml".to_string()),
-    ];
-    let query = [("delete", "")];
-    let uri = bucket_uri(&invocation.bucket);
-    let response = send_signed(
-        client, endpoint, invocation, "POST", &uri, &query, &body, &headers,
-    )
-    .await?;
-    interpret_delete_response(keys, response.status, &response.body)
-}
-
-async fn delete_one(
-    client: &reqwest::Client,
-    endpoint: &Endpoint,
-    invocation: &Invocation,
-    key: &str,
-) -> Result<(), String> {
-    let uri = sigv4::object_uri(&invocation.bucket, key);
-    let response = send_signed(client, endpoint, invocation, "DELETE", &uri, &[], b"", &[]).await?;
-    if (200..300).contains(&response.status) || response.status == 404 {
-        Ok(())
-    } else {
-        Err(s3_error_summary(response.status, &response.body))
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,16 +1097,6 @@ async fn send_signed(
         status,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
-}
-
-fn note_failure(logged: &mut usize, key: &str, err: &str) {
-    if *logged < 8 {
-        eprintln!("s3wrk: delete {key}: {err}");
-        *logged += 1;
-    } else if *logged == 8 {
-        eprintln!("s3wrk: further delete errors omitted");
-        *logged += 1;
-    }
 }
 
 fn xml_escape(text: &str) -> String {
@@ -806,5 +1408,319 @@ mod tests {
             1000
         );
         assert_eq!(bucket_uri("s3wrk-rustfs-bench"), "/s3wrk-rustfs-bench");
+    }
+
+    #[test]
+    fn known_key_count_and_shards_follow_the_index_layout() {
+        assert_eq!(known_key_count(Op::Prepare, Some(3000), 10), 0);
+        assert_eq!(known_key_count(Op::Get, Some(3000), 50_000), 3000);
+        assert_eq!(known_key_count(Op::Put, None, 214_550), 214_550);
+        assert_eq!(known_key_count(Op::Put, Some(100), 214_550), 100);
+
+        let base = object_prefix("s3wrk", 4096);
+        let shards = list_shard_prefixes(&base, 0, 2500);
+        assert_eq!(shards.len(), 3);
+        for index in 0..2500 {
+            let key = object_key("s3wrk", 4096, index);
+            let hits = shards
+                .iter()
+                .filter(|shard| key.starts_with(shard.as_str()))
+                .count();
+            assert_eq!(hits, 1, "{key} shards={shards:?}");
+        }
+        assert_eq!(parse_index(&base, &object_key("s3wrk", 4096, 42)), Some(42));
+        assert_eq!(parse_index(&base, "s3wrk/4096/not-an-index"), None);
+    }
+
+    #[test]
+    fn quiet_delete_splits_success_retry_and_permanent_errors() {
+        let keys = vec!["ok".to_string(), "flaky".to_string(), "denied".to_string()];
+        let body = "<?xml version=\"1.0\"?><DeleteResult>\
+            <Error><Key>flaky</Key><Code>InternalError</Code><Message>try again</Message></Error>\
+            <Error><Key>denied</Key><Code>AccessDenied</Code><Message>no</Message></Error>\
+            </DeleteResult>";
+        let split = interpret_quiet_delete(&keys, 200, body).unwrap();
+        assert_eq!(split.deleted, 1);
+        assert_eq!(split.retry, vec!["flaky".to_string()]);
+        assert_eq!(split.permanent.len(), 1);
+        assert_eq!(split.permanent[0].code, "AccessDenied");
+
+        let gone = "<DeleteResult><Error><Key>ok</Key><Code>NoSuchKey</Code><Message>missing</Message></Error></DeleteResult>";
+        let split = interpret_quiet_delete(&["ok".into()], 200, gone).unwrap();
+        assert_eq!(split.deleted, 1);
+        assert!(split.retry.is_empty());
+        assert!(split.permanent.is_empty());
+
+        let split = interpret_quiet_delete(&keys, 200, "<DeleteResult></DeleteResult>").unwrap();
+        assert_eq!(split.deleted, 3);
+        assert!(interpret_quiet_delete(&keys, 200, "")
+            .unwrap()
+            .retry
+            .is_empty());
+        assert!(matches!(
+            interpret_quiet_delete(
+                &keys,
+                503,
+                "<Error><Code>SlowDown</Code><Message>slow</Message></Error>"
+            ),
+            Err(IoError::Transient(_))
+        ));
+        assert!(matches!(
+            interpret_quiet_delete(
+                &keys,
+                403,
+                "<Error><Code>AccessDenied</Code><Message>no</Message></Error>"
+            ),
+            Err(IoError::Fatal(_))
+        ));
+        assert!(delete_objects_body(&["a"], true).contains("<Quiet>true</Quiet>"));
+    }
+
+    struct IndexSet {
+        prefix: String,
+        size: u64,
+        base: String,
+        present: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    }
+
+    impl CleanupTransport for IndexSet {
+        async fn list_page(
+            &self,
+            _endpoint: usize,
+            prefix: &str,
+            _token: Option<String>,
+            start_after: Option<String>,
+            max_keys: u32,
+        ) -> Result<ListPage, IoError> {
+            let after = start_after
+                .as_deref()
+                .and_then(|key| parse_index(&self.base, key));
+            let present = self.present.lock().unwrap();
+            let mut keys = Vec::new();
+            for index in present.iter().copied() {
+                if after.is_some_and(|after| index <= after) {
+                    continue;
+                }
+                let key = object_key(&self.prefix, self.size, index);
+                if !key.starts_with(prefix) {
+                    continue;
+                }
+                keys.push(key);
+                if keys.len() == max_keys as usize {
+                    break;
+                }
+            }
+            Ok(ListPage {
+                keys,
+                truncated: false,
+                continuation_token: None,
+            })
+        }
+
+        async fn delete_batch(
+            &self,
+            _endpoint: usize,
+            keys: Vec<String>,
+        ) -> Result<QuietSplit, IoError> {
+            let mut present = self.present.lock().unwrap();
+            for key in &keys {
+                if let Some(index) = parse_index(&self.base, key) {
+                    present.remove(&index);
+                }
+            }
+            Ok(QuietSplit {
+                deleted: keys.len() as u64,
+                retry: Vec::new(),
+                permanent: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_finds_the_highest_numeric_index() {
+        let prefix = "s3wrk";
+        let size = 4096u64;
+        let base = object_prefix(prefix, size);
+        let dense = IndexSet {
+            prefix: prefix.into(),
+            size,
+            base: base.clone(),
+            present: std::sync::Mutex::new((0..2500).collect()),
+        };
+        assert_eq!(
+            highest_index(&dense, &base, prefix, size).await.unwrap(),
+            2500
+        );
+
+        let sparse = IndexSet {
+            prefix: prefix.into(),
+            size,
+            base: base.clone(),
+            present: std::sync::Mutex::new([5u64, 100, 1000].into_iter().collect()),
+        };
+        assert_eq!(
+            highest_index(&sparse, &base, prefix, size).await.unwrap(),
+            1001
+        );
+
+        let empty = IndexSet {
+            prefix: prefix.into(),
+            size,
+            base: base.clone(),
+            present: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        };
+        assert_eq!(highest_index(&empty, &base, prefix, size).await.unwrap(), 0);
+    }
+
+    struct PageFeed {
+        pages: std::sync::Mutex<std::collections::VecDeque<ListPage>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        delay_ms: u64,
+    }
+
+    impl CleanupTransport for PageFeed {
+        async fn list_page(
+            &self,
+            _endpoint: usize,
+            _prefix: &str,
+            _token: Option<String>,
+            _start_after: Option<String>,
+            _max_keys: u32,
+        ) -> Result<ListPage, IoError> {
+            let page = self.pages.lock().unwrap().pop_front().unwrap_or(ListPage {
+                keys: Vec::new(),
+                truncated: false,
+                continuation_token: None,
+            });
+            Ok(page)
+        }
+
+        async fn delete_batch(
+            &self,
+            _endpoint: usize,
+            keys: Vec<String>,
+        ) -> Result<QuietSplit, IoError> {
+            let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::Relaxed);
+            if self.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            }
+            let outcome = if keys.iter().any(|key| key == "denied") {
+                self.deleted
+                    .lock()
+                    .unwrap()
+                    .extend(keys.iter().filter(|key| key.as_str() == "ok").cloned());
+                QuietSplit {
+                    deleted: keys.iter().filter(|key| key.as_str() == "ok").count() as u64,
+                    retry: keys
+                        .iter()
+                        .filter(|key| key.as_str() == "flaky")
+                        .cloned()
+                        .collect(),
+                    permanent: vec![DeleteError {
+                        key: "denied".into(),
+                        code: "AccessDenied".into(),
+                        message: "no".into(),
+                    }],
+                }
+            } else {
+                self.deleted.lock().unwrap().extend(keys.iter().cloned());
+                QuietSplit {
+                    deleted: keys.len() as u64,
+                    retry: Vec::new(),
+                    permanent: Vec::new(),
+                }
+            };
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+            Ok(outcome)
+        }
+    }
+
+    fn indexed_page(start: u64, len: u64, token: Option<&str>) -> ListPage {
+        ListPage {
+            keys: (start..start + len)
+                .map(|index| format!("k{index:04}"))
+                .collect(),
+            truncated: token.is_some(),
+            continuation_token: token.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_lists_every_page_and_deletes_concurrently() {
+        let mut pages = std::collections::VecDeque::new();
+        for page in 0..8 {
+            let token = if page == 7 {
+                None
+            } else {
+                Some(format!("{page}"))
+            };
+            pages.push_back(indexed_page(page * 10, 10, token.as_deref()));
+        }
+        let feed = Arc::new(PageFeed {
+            pages: std::sync::Mutex::new(pages),
+            deleted: std::sync::Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            delay_ms: 30,
+        });
+        let report = run_pipeline(
+            Arc::clone(&feed),
+            3,
+            4,
+            vec!["s3wrk/4096/".into()],
+            0,
+            "s3wrk",
+            4096,
+        )
+        .await;
+        assert_eq!(report.deleted, 80);
+        assert_eq!(report.failed, 0);
+        assert!(feed.pages.lock().unwrap().is_empty());
+        let max = feed.max_in_flight.load(Ordering::Relaxed);
+        assert!(max > 1, "deletes did not overlap, max in flight {max}");
+        assert!(
+            max <= 4,
+            "cleanup concurrency exceeded, max in flight {max}"
+        );
+        assert_eq!(feed.deleted.lock().unwrap().len(), 80);
+    }
+
+    #[tokio::test]
+    async fn pipeline_retries_transient_keys_and_reports_permanent_errors() {
+        let mut pages = std::collections::VecDeque::new();
+        pages.push_back(ListPage {
+            keys: vec!["ok".into(), "flaky".into(), "denied".into()],
+            truncated: false,
+            continuation_token: None,
+        });
+        let feed = Arc::new(PageFeed {
+            pages: std::sync::Mutex::new(pages),
+            deleted: std::sync::Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            delay_ms: 0,
+        });
+        let report = run_pipeline(
+            Arc::clone(&feed),
+            2,
+            2,
+            vec!["s3wrk/4096/".into()],
+            0,
+            "s3wrk",
+            4096,
+        )
+        .await;
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].key, "denied");
+        assert_eq!(report.errors[0].code, "AccessDenied");
+        let deleted = feed.deleted.lock().unwrap().clone();
+        assert!(deleted.iter().any(|key| key == "ok"));
+        assert!(deleted.iter().any(|key| key == "flaky"));
+        assert!(!deleted.iter().any(|key| key == "denied"));
     }
 }
