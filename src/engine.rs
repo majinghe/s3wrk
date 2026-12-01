@@ -72,11 +72,12 @@ impl fmt::Display for OpenError {
         match self {
             Self::Stub => write!(
                 f,
-                "NIXL is not linked (stub build). Refusing to send traffic. \
+                "NIXL is not linked (stub build). Refusing to send RDMA traffic. \
                  On Linux, install NIXL {ver} under NIXL_PREFIX (default \
                  {prefix}) and UCX under /opt/ucx, then run scripts/build.sh \
                  --release. That sets NIXL_NO_STUBS_FALLBACK=1 so a missing \
-                 library fails the build instead of producing this binary.",
+                 library fails the build instead of producing this binary. \
+                 --transport http does not use NIXL and can run this binary as-is.",
                 ver = crate::NIXL_LIBRARY_VERSION,
                 prefix = env!("S3WRK_NIXL_PREFIX"),
             ),
@@ -89,6 +90,19 @@ impl fmt::Display for OpenError {
 }
 
 impl std::error::Error for OpenError {}
+
+/// Deterministic object bytes. RDMA paints each registered window once.
+/// HTTP fills one buffer and reuses it for every PUT.
+pub fn paint_payload(buf: &mut [u8]) {
+    let mut state = 0x6a09_e667_f3bc_c909u64;
+    for chunk in buf.chunks_mut(8) {
+        state = state
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(0xbf58_476d_1ce4_e5b9);
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+}
 
 pub fn open(concurrency: usize, window: u64) -> Result<Engine, OpenError> {
     #[cfg(all(feature = "nixl", target_os = "linux"))]
@@ -227,7 +241,7 @@ mod native {
             let offset = index * window;
             let win_ptr = unsafe { ptr.add(offset) };
             let slice = unsafe { std::slice::from_raw_parts_mut(win_ptr, window) };
-            paint(slice);
+            super::paint_payload(slice);
             windows.push(Window {
                 addr: win_ptr as u64,
                 ptr: win_ptr,
@@ -281,17 +295,6 @@ mod native {
         // Printable ASCII, well under the 128-byte agent-name limit.
         format!("s3wrk-{}-{mixed:016x}", std::process::id())
     }
-
-    fn paint(buf: &mut [u8]) {
-        let mut state = 0x6a09_e667_f3bc_c909u64;
-        for chunk in buf.chunks_mut(8) {
-            state = state
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add(0xbf58_476d_1ce4_e5b9);
-            let bytes = state.to_le_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -312,5 +315,16 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("stub"), "{text}");
         assert!(text.contains("No") || text.contains("Refusing"), "{text}");
+    }
+
+    #[test]
+    fn payload_paint_is_deterministic() {
+        let mut first = vec![0u8; 24];
+        let mut second = vec![0u8; 24];
+        paint_payload(&mut first);
+        paint_payload(&mut second);
+        assert_eq!(first, second);
+        assert_ne!(first, vec![0u8; 24]);
+        assert_eq!(&first[..8], &second[..8]);
     }
 }

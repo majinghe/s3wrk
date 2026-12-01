@@ -1,10 +1,13 @@
-//! s3wrk benchmarks RustFS S3-over-RDMA on NIXL/UCX.
+//! s3wrk benchmarks RustFS S3.
 //!
-//! The data path is the one documented for RustFS and implemented by `rc
-//! --data-transport rdma --rdma-backend nixl`: a signed S3 request with an
-//! empty body, the client's NIXL agent metadata, and a registered host
-//! buffer. The server moves the bytes. A response without `x-amz-rdma-reply`
-//! is a failed operation, never a successful HTTP transfer.
+//! `--transport rdma` (the default) is the path documented for RustFS and
+//! implemented by `rc --data-transport rdma --rdma-backend nixl`: a signed S3
+//! request with an empty body, the client's NIXL agent metadata, and a
+//! registered host buffer. The server moves the bytes. A response without
+//! `x-amz-rdma-reply` is a failed operation, never a successful HTTP transfer.
+//!
+//! `--transport http` runs the same benchmark with the object bytes in the
+//! HTTP body. It does not initialize NIXL and does not require RDMA hardware.
 
 pub mod bench;
 pub mod cli;

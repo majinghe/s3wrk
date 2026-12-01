@@ -11,17 +11,31 @@ fn main() {
 
 fn run() -> Result<i32, String> {
     let invocation = s3wrk::cli::from_env()?;
-    // NIXL comes up before any socket is opened. A stub build or an agent
-    // that cannot register host memory exits here.
+    // HTTP must not touch NIXL. RDMA still brings the agent up before any
+    // socket is opened, and a stub build or a failed registration exits here.
+    match invocation.transport {
+        s3wrk::cli::Transport::Rdma => run_rdma(invocation),
+        s3wrk::cli::Transport::Http => {
+            let runtime = tokio_runtime()?;
+            Ok(runtime.block_on(s3wrk::bench::run_http(invocation)))
+        }
+    }
+}
+
+fn run_rdma(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
     let mut engine = s3wrk::engine::open(invocation.concurrent, invocation.window)
         .map_err(|err| err.to_string())?;
     let parts = engine.runtime();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|err| format!("tokio runtime: {err}"))?;
+    let runtime = tokio_runtime()?;
     let code = runtime.block_on(s3wrk::bench::run(parts, invocation));
     drop(engine);
     Ok(code)
+}
+
+fn tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|err| format!("tokio runtime: {err}"))
 }
