@@ -1,17 +1,27 @@
-//! Concurrent put and get. Each worker keeps one registered window and
-//! reuses it for every operation. Nothing in this module falls back to
-//! copying the object through the HTTP body.
+//! Concurrent put and get.
+//!
+//! `--transport rdma` (the default) keeps one registered window per worker and
+//! never copies the object through the HTTP body. `--transport http` sends one
+//! pre-allocated buffer in the request body and does not open a NIXL agent.
 
-use crate::cli::{object_key, Endpoint, Invocation, Op};
+use crate::cli::{object_key, Endpoint, Invocation, Op, Transport};
 use crate::engine::{RuntimeParts, Window};
 use crate::sigv4::{self, SignInput};
 use crate::stats::{self, Tally};
 use crate::wire::{self, Outcome};
+use bytes::Bytes;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
+    if invocation.transport != Transport::Rdma {
+        eprintln!(
+            "s3wrk: refusing to send RDMA traffic for --transport {}",
+            invocation.transport
+        );
+        return 1;
+    }
     let client = match http_client(&invocation) {
         Ok(client) => client,
         Err(err) => {
@@ -41,7 +51,75 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         parts.windows.len(),
         crate::size::format_bytes(invocation.window)
     );
+    let mode = Mode::Rdma {
+        agent_name: parts.agent_name,
+        metadata_b64: parts.metadata_b64,
+    };
+    drive(invocation, client, mode, parts.windows).await
+}
 
+/// Plain HTTP benchmark. Does not initialize NIXL or register host memory.
+pub async fn run_http(invocation: Invocation) -> i32 {
+    if invocation.transport != Transport::Http {
+        eprintln!(
+            "s3wrk: refusing to start the HTTP benchmark for --transport {}",
+            invocation.transport
+        );
+        return 1;
+    }
+    let client = match http_client(&invocation) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("s3wrk: {err}");
+            return 1;
+        }
+    };
+    let len = match usize::try_from(invocation.object_size) {
+        Ok(len) => len,
+        Err(_) => {
+            eprintln!("s3wrk: object size does not fit this process");
+            return 1;
+        }
+    };
+    // A pure GET never sends a body. prepare and put share one buffer.
+    let will_put = invocation.op != Op::Get || invocation.prepare_first;
+    let payload = if will_put {
+        http_payload(len)
+    } else {
+        Bytes::new()
+    };
+    eprintln!(
+        "s3wrk: HTTP transport (NIXL not initialized), object {}, {} in flight",
+        crate::size::format_bytes(invocation.object_size),
+        invocation.concurrent
+    );
+    drive(invocation, client, Mode::Http { payload }, Vec::new()).await
+}
+
+/// Object bytes for an HTTP PUT. Clones share the allocation (`Bytes`).
+fn http_payload(len: usize) -> Bytes {
+    let mut buf = vec![0u8; len];
+    crate::engine::paint_payload(&mut buf);
+    Bytes::from(buf)
+}
+
+#[derive(Clone)]
+enum Mode {
+    Rdma {
+        agent_name: String,
+        metadata_b64: String,
+    },
+    Http {
+        payload: Bytes,
+    },
+}
+
+async fn drive(
+    invocation: Invocation,
+    client: reqwest::Client,
+    mode: Mode,
+    mut windows: Vec<Window>,
+) -> i32 {
     // Control-plane calls carry no NIXL headers. The bucket has to exist
     // before prepare, put, or get sends a data request.
     if let Err(err) = crate::s3api::ensure_bucket(&client, &invocation).await {
@@ -49,14 +127,12 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         return 1;
     }
 
-    let mut windows = parts.windows;
     if invocation.prepare_first {
         let (code, returned, report, issued) = phase(
             &invocation,
-            &parts.agent_name,
-            &parts.metadata_b64,
             &client,
-            windows,
+            &mode,
+            std::mem::take(&mut windows),
             Phase {
                 name: "prepare",
                 put: true,
@@ -73,8 +149,12 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
             let known = issued.min(invocation.objects.unwrap_or(issued));
             return finish(&invocation, &client, &report, known).await;
         }
+        let via = match invocation.transport {
+            Transport::Rdma => "RDMA",
+            Transport::Http => "HTTP",
+        };
         eprintln!(
-            "s3wrk: prepared {} objects over RDMA",
+            "s3wrk: prepared {} objects over {via}",
             report.successful_ops
         );
     }
@@ -110,15 +190,8 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
             cycle: invocation.objects,
         },
     };
-    let (_code, _windows, report, issued) = phase(
-        &invocation,
-        &parts.agent_name,
-        &parts.metadata_b64,
-        &client,
-        windows,
-        phase_spec,
-    )
-    .await;
+    let (_code, _windows, report, issued) =
+        phase(&invocation, &client, &mode, windows, phase_spec).await;
     let known = crate::s3api::known_key_count(invocation.op, invocation.objects, issued);
     finish(&invocation, &client, &report, known).await
 }
@@ -173,10 +246,15 @@ struct Phase {
 
 fn emit(invocation: &Invocation, report: &stats::Report) {
     if report.exit_code == 2 {
-        eprintln!(
-            "s3wrk: finished without a usable RDMA receipt, or a 2xx response omitted {}",
-            wire::RDMA_REPLY_HEADER
-        );
+        match invocation.transport {
+            Transport::Rdma => eprintln!(
+                "s3wrk: finished without a usable RDMA receipt, or a 2xx response omitted {}",
+                wire::RDMA_REPLY_HEADER
+            ),
+            Transport::Http => {
+                eprintln!("s3wrk: finished with no successful HTTP transfer");
+            }
+        }
     }
     if invocation.json {
         println!("{}", stats::format_json(report));
@@ -187,9 +265,8 @@ fn emit(invocation: &Invocation, report: &stats::Report) {
 
 async fn phase(
     invocation: &Invocation,
-    agent_name: &str,
-    metadata_b64: &str,
     client: &reqwest::Client,
+    mode: &Mode,
     windows: Vec<Window>,
     spec: Phase,
 ) -> (i32, Vec<Window>, stats::Report, u64) {
@@ -203,8 +280,7 @@ async fn phase(
         prefix: invocation.prefix.clone(),
         object_size: invocation.object_size,
         client: client.clone(),
-        agent_name: agent_name.to_string(),
-        metadata_b64: metadata_b64.to_string(),
+        mode: mode.clone(),
         put: spec.put,
         limit: spec.limit,
         cycle: spec.cycle,
@@ -219,15 +295,20 @@ async fn phase(
         errors: Mutex::new(Vec::new()),
     });
 
-    let mut joins = Vec::with_capacity(windows.len());
-    for window in windows {
+    let slots: Vec<Option<Window>> = match mode {
+        Mode::Rdma { .. } => windows.into_iter().map(Some).collect(),
+        Mode::Http { .. } => (0..invocation.concurrent).map(|_| None).collect(),
+    };
+    let mut joins = Vec::with_capacity(slots.len());
+    for window in slots {
         let shared = Arc::clone(&shared);
         joins.push(tokio::spawn(async move { worker(shared, window).await }));
     }
     let mut windows = Vec::with_capacity(joins.len());
     for join in joins {
         match join.await {
-            Ok(window) => windows.push(window),
+            Ok(Some(window)) => windows.push(window),
+            Ok(None) => {}
             Err(err) => eprintln!("s3wrk: worker stopped: {err}"),
         }
     }
@@ -247,6 +328,7 @@ async fn phase(
     );
     let report = stats::report(
         spec.name,
+        invocation.transport,
         invocation.object_size,
         invocation.concurrent,
         elapsed,
@@ -257,7 +339,7 @@ async fn phase(
     (report.exit_code, windows, report, issued)
 }
 
-async fn worker(shared: Arc<Shared>, mut window: Window) -> Window {
+async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> Option<Window> {
     while let Some(index) = shared.next_index() {
         let started = Instant::now();
         let key_index = match shared.cycle {
@@ -267,7 +349,7 @@ async fn worker(shared: Arc<Shared>, mut window: Window) -> Window {
         let endpoint = shared.endpoints[index as usize % shared.endpoints.len()].clone();
         let origin = endpoint.origin();
         let key = object_key(&shared.prefix, shared.object_size, key_index);
-        match execute(&shared, &mut window, &endpoint, &key).await {
+        match execute(&shared, window.as_mut(), &endpoint, &key).await {
             Ok(outcome) => {
                 let elapsed = started.elapsed().as_nanos() as u64;
                 shared.record(outcome, elapsed, &origin, &key);
@@ -288,32 +370,43 @@ async fn worker(shared: Arc<Shared>, mut window: Window) -> Window {
 
 async fn execute(
     shared: &Shared,
+    window: Option<&mut Window>,
+    endpoint: &Endpoint,
+    key: &str,
+) -> Result<Outcome, String> {
+    match &shared.mode {
+        Mode::Rdma { .. } => {
+            let Some(window) = window else {
+                return Err("internal: RDMA worker is missing its window".into());
+            };
+            execute_rdma(shared, window, endpoint, key).await
+        }
+        Mode::Http { .. } => execute_http(shared, endpoint, key).await,
+    }
+}
+
+async fn execute_rdma(
+    shared: &Shared,
     window: &mut Window,
     endpoint: &Endpoint,
     key: &str,
 ) -> Result<Outcome, String> {
+    let (agent_name, metadata_b64) = match &shared.mode {
+        Mode::Rdma {
+            agent_name,
+            metadata_b64,
+        } => (agent_name.as_str(), metadata_b64.as_str()),
+        Mode::Http { .. } => {
+            return Err("internal: RDMA request while transport is http".into());
+        }
+    };
     let uri = sigv4::object_uri(&shared.bucket, key);
     let url = format!("{}{uri}", endpoint.origin());
     let buffer = wire::dram_buffer(window.addr(), shared.object_size)?;
     // The payload already sits in the window. Touch the prefix so the
     // compiler cannot treat the registered memory as unused.
     let _ = window.bytes_mut(shared.object_size as usize);
-
-    let mut owned = vec![
-        ("user-agent".to_string(), "s3wrk".to_string()),
-        (
-            wire::NIXL_AGENT_HEADER.to_string(),
-            shared.agent_name.clone(),
-        ),
-        (
-            wire::NIXL_METADATA_HEADER.to_string(),
-            shared.metadata_b64.clone(),
-        ),
-        (wire::NIXL_BUFFER_HEADER.to_string(), buffer),
-    ];
-    if shared.put {
-        owned.push(("content-length".to_string(), "0".to_string()));
-    }
+    let owned = rdma_request_headers(agent_name, metadata_b64, &buffer, shared.put);
     let refs: Vec<(&str, &str)> = owned
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -364,6 +457,105 @@ async fn execute(
     ))
 }
 
+async fn execute_http(shared: &Shared, endpoint: &Endpoint, key: &str) -> Result<Outcome, String> {
+    let body = match &shared.mode {
+        Mode::Http { payload } if shared.put => {
+            if payload.len() as u64 != shared.object_size {
+                return Err("internal: HTTP payload length does not match the object size".into());
+            }
+            // Refcount bump. Every PUT sends the same pre-allocated buffer.
+            Some(payload.clone())
+        }
+        Mode::Http { .. } => None,
+        Mode::Rdma { .. } => {
+            return Err("internal: HTTP request while transport is rdma".into());
+        }
+    };
+    let uri = sigv4::object_uri(&shared.bucket, key);
+    let url = format!("{}{uri}", endpoint.origin());
+    let owned = http_request_headers(shared.put, shared.object_size);
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    // UNSIGNED-PAYLOAD matches the RDMA data path, so HTTP mode does not
+    // hash the object on every request.
+    let signed = sigv4::sign(&SignInput {
+        method: if shared.put { "PUT" } else { "GET" },
+        canonical_uri: &uri,
+        query: &[],
+        host: &endpoint.host_header(),
+        region: &shared.region,
+        access_key: &shared.access_key,
+        secret_key: &shared.secret_key,
+        headers: &refs,
+        now: std::time::SystemTime::now(),
+        payload_hash: None,
+    })?;
+
+    let method = if shared.put {
+        reqwest::Method::PUT
+    } else {
+        reqwest::Method::GET
+    };
+    let mut builder = shared.client.request(method, &url);
+    for (name, value) in &owned {
+        builder = builder.header(name, value);
+    }
+    builder = builder
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", signed.payload_hash)
+        .header("authorization", &signed.authorization);
+    if let Some(body) = body {
+        builder = builder.body(body);
+    }
+    let response = shared
+        .client
+        .execute(builder.build().map_err(|err| err.to_string())?)
+        .await
+        .map_err(|err| err.to_string())?;
+    let status = response.status().as_u16();
+    // Drain the body so the transfer is end-to-end and the length is real.
+    let bytes = response.bytes().await.map_err(|err| err.to_string())?;
+    Ok(wire::classify_http(
+        status,
+        bytes.len() as u64,
+        shared.put,
+        shared.object_size,
+    ))
+}
+
+/// Headers on an RDMA data request. The body stays empty; NIXL moves the bytes.
+fn rdma_request_headers(
+    agent_name: &str,
+    metadata_b64: &str,
+    buffer: &str,
+    put: bool,
+) -> Vec<(String, String)> {
+    let mut owned = vec![
+        ("user-agent".to_string(), "s3wrk".to_string()),
+        (wire::NIXL_AGENT_HEADER.to_string(), agent_name.to_string()),
+        (
+            wire::NIXL_METADATA_HEADER.to_string(),
+            metadata_b64.to_string(),
+        ),
+        (wire::NIXL_BUFFER_HEADER.to_string(), buffer.to_string()),
+    ];
+    if put {
+        owned.push(("content-length".to_string(), "0".to_string()));
+    }
+    owned
+}
+
+/// Headers on an HTTP data request. No NIXL metadata. PUT names the real length.
+fn http_request_headers(put: bool, object_size: u64) -> Vec<(String, String)> {
+    let mut owned = vec![("user-agent".to_string(), "s3wrk".to_string())];
+    if put {
+        owned.push(("content-length".to_string(), object_size.to_string()));
+    }
+    owned
+}
+
 struct Shared {
     endpoints: Vec<Endpoint>,
     access_key: String,
@@ -373,8 +565,7 @@ struct Shared {
     prefix: String,
     object_size: u64,
     client: reqwest::Client,
-    agent_name: String,
-    metadata_b64: String,
+    mode: Mode,
     put: bool,
     limit: Option<u64>,
     cycle: Option<u64>,
@@ -457,7 +648,9 @@ impl Shared {
 
 fn outcome_message(outcome: &Outcome) -> String {
     match outcome {
-        Outcome::Success { bytes } => format!("transferred {bytes} bytes"),
+        Outcome::Success { bytes } | Outcome::Http { bytes } => {
+            format!("transferred {bytes} bytes")
+        }
         Outcome::MissingReply { status, body_len } => format!(
             "missing {} (HTTP {status}, HTTP body {body_len} bytes)",
             wire::RDMA_REPLY_HEADER
@@ -477,4 +670,535 @@ fn http_client(invocation: &Invocation) -> Result<reqwest::Client, String> {
         builder = builder.danger_accept_invalid_certs(true);
     }
     builder.build().map_err(|err| format!("HTTP client: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Endpoint, Scheme};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn rdma_headers_advertise_nixl_and_an_empty_body() {
+        let headers = rdma_request_headers("agent", "b64", "dram:0:4096:4", true);
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == wire::NIXL_AGENT_HEADER && value == "agent"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == wire::NIXL_METADATA_HEADER && value == "b64"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == wire::NIXL_BUFFER_HEADER && value == "dram:0:4096:4"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "content-length" && value == "0"));
+        let get = rdma_request_headers("agent", "b64", "dram:0:1:4", false);
+        assert!(get.iter().all(|(name, _)| name != "content-length"));
+        assert!(get.iter().any(|(name, _)| name == wire::NIXL_BUFFER_HEADER));
+    }
+
+    #[test]
+    fn http_headers_omit_nixl_and_name_the_object_length() {
+        let headers = http_request_headers(true, 128);
+        assert!(headers
+            .iter()
+            .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "content-length" && value == "128"));
+        let get = http_request_headers(false, 128);
+        assert!(get.iter().all(|(name, _)| name != "content-length"));
+        assert!(get
+            .iter()
+            .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
+    }
+
+    #[test]
+    fn http_put_payload_is_one_shared_buffer() {
+        let payload = http_payload(1024 * 1024);
+        let cloned = payload.clone();
+        assert_eq!(payload.len(), 1024 * 1024);
+        assert_eq!(payload.as_ptr(), cloned.as_ptr());
+        assert!(payload.iter().any(|byte| *byte != 0));
+        let mut painted = vec![0u8; payload.len()];
+        crate::engine::paint_payload(&mut painted);
+        assert_eq!(&payload[..], painted.as_slice());
+    }
+
+    #[tokio::test]
+    async fn http_runner_refuses_rdma_transport() {
+        let mut invocation = http_inv(&[1], Op::Put, 32, 1, 1, false, true);
+        invocation.transport = Transport::Rdma;
+        assert_eq!(run_http(invocation).await, 1);
+    }
+
+    #[tokio::test]
+    async fn http_put_sends_the_body_without_nixl_headers_and_cleans_up() {
+        let mock = Arc::new(Mock::new(128, 128));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(
+            &[port],
+            Op::Put,
+            128,
+            4,
+            2,
+            false,
+            false,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        let puts = object_hits(&hits, "PUT");
+        assert_eq!(puts.len(), 4, "hits={hits:?}");
+        let expected = http_payload(128);
+        let mut paths = Vec::new();
+        for hit in &puts {
+            assert_eq!(
+                header(hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+            assert_eq!(header(hit, "content-length"), Some("128"));
+            assert_eq!(header(hit, "user-agent"), Some("s3wrk"));
+            assert!(header(hit, "authorization").is_some());
+            assert_eq!(hit.body.as_slice(), expected.as_ref());
+            paths.push(hit.path.clone());
+        }
+        paths.sort();
+        let mut want: Vec<_> = (0..4)
+            .map(|index| format!("/bench/{}", object_key("s3wrk", 128, index)))
+            .collect();
+        want.sort();
+        assert_eq!(paths, want);
+        assert_control_plane_hashes_its_body(&hits);
+        assert_deleted(&hits, 128, 4);
+    }
+
+    #[tokio::test]
+    async fn http_get_drains_the_body_and_checks_its_length() {
+        let mock = Arc::new(Mock::new(64, 64));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(&[port], Op::Get, 64, 3, 2, false, true))).await;
+        assert_eq!(code, 0, "short or unread bodies would not succeed");
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        let gets = object_hits(&hits, "GET");
+        assert_eq!(gets.len(), 3, "hits={hits:?}");
+        for hit in &gets {
+            assert_eq!(
+                header(hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+            assert!(header(hit, "authorization").is_some());
+            assert!(hit
+                .headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
+        }
+        assert!(hits.iter().all(|hit| hit.method != "POST"));
+    }
+
+    #[tokio::test]
+    async fn http_get_short_body_fails_without_calling_it_a_missing_receipt() {
+        // Chunked, with no content-length, so the only way to know the length
+        // is to read the body. A 200 of the wrong size is a failed op, not an
+        // RDMA missing-reply.
+        let mock = Arc::new(Mock::new(64, 1));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(&[port], Op::Get, 64, 2, 1, false, true))).await;
+        assert_eq!(code, 2);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        assert_eq!(object_hits(&hits, "GET").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_prepare_writes_the_working_set_and_does_not_delete_it() {
+        let mock = Arc::new(Mock::new(32, 32));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(
+            &[port],
+            Op::Prepare,
+            32,
+            3,
+            2,
+            false,
+            false,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        assert_eq!(object_hits(&hits, "PUT").len(), 3);
+        assert!(object_hits(&hits, "GET").is_empty());
+        assert!(hits.iter().all(|hit| hit.method != "POST"));
+        let expected = http_payload(32);
+        for hit in object_hits(&hits, "PUT") {
+            assert_eq!(hit.body.as_slice(), expected.as_ref());
+            assert_eq!(
+                header(&hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_get_prepare_puts_then_gets_then_cleans_up() {
+        let mock = Arc::new(Mock::new(48, 48));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(&[port], Op::Get, 48, 3, 2, true, false))).await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        let puts = object_hits(&hits, "PUT");
+        let gets = object_hits(&hits, "GET");
+        assert_eq!(puts.len(), 3, "hits={hits:?}");
+        assert_eq!(gets.len(), 3, "hits={hits:?}");
+        let expected = http_payload(48);
+        for hit in &puts {
+            assert_eq!(hit.body.as_slice(), expected.as_ref());
+            assert_eq!(header(hit, "content-length"), Some("48"));
+            assert_eq!(
+                header(hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+        }
+        for hit in &gets {
+            assert_eq!(
+                header(hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+        }
+        // Prepare runs before the measured GET, so the first object request is a PUT.
+        let first_object = hits
+            .iter()
+            .find(|hit| hit.path.contains("/s3wrk/"))
+            .unwrap();
+        assert_eq!(first_object.method, "PUT");
+        assert_deleted(&hits, 48, 3);
+    }
+
+    #[tokio::test]
+    async fn http_put_noclear_skips_delete() {
+        let mock = Arc::new(Mock::new(16, 16));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(&[port], Op::Put, 16, 2, 1, false, true))).await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        assert_eq!(object_hits(&hits, "PUT").len(), 2);
+        assert!(hits.iter().all(|hit| hit.method != "POST"));
+        assert!(hits.iter().all(|hit| hit.method != "GET"));
+    }
+
+    #[tokio::test]
+    async fn http_put_round_robins_hosts() {
+        let left = Arc::new(Mock::new(32, 32));
+        let right = Arc::new(Mock::new(32, 32));
+        let left_port = spawn(&left).await;
+        let right_port = spawn(&right).await;
+        let code = timeout(run_http(http_inv(
+            &[left_port, right_port],
+            Op::Put,
+            32,
+            4,
+            2,
+            false,
+            true,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(object_hits(&left.hits(), "PUT").len(), 2);
+        assert_eq!(object_hits(&right.hits(), "PUT").len(), 2);
+        assert_no_nixl(&left.hits());
+        assert_no_nixl(&right.hits());
+        let mut indexes = Vec::new();
+        for hit in object_hits(&left.hits(), "PUT")
+            .into_iter()
+            .chain(object_hits(&right.hits(), "PUT"))
+        {
+            indexes.push(hit.path.rsplit('/').next().unwrap().to_string());
+        }
+        indexes.sort();
+        assert_eq!(
+            indexes,
+            vec![
+                "0000000000000000".to_string(),
+                "0000000000000001".to_string(),
+                "0000000000000002".to_string(),
+                "0000000000000003".to_string(),
+            ]
+        );
+    }
+
+    fn http_inv(
+        ports: &[u16],
+        op: Op,
+        size: u64,
+        objects: u64,
+        concurrent: usize,
+        prepare_first: bool,
+        noclear: bool,
+    ) -> Invocation {
+        Invocation {
+            op,
+            endpoints: ports
+                .iter()
+                .copied()
+                .map(|port| Endpoint {
+                    scheme: Scheme::Http,
+                    host: "127.0.0.1".into(),
+                    port,
+                })
+                .collect(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            bucket: "bench".into(),
+            object_size: size,
+            window: crate::size::window_bytes(size),
+            concurrent,
+            duration: None,
+            objects: Some(objects),
+            region: "us-east-1".into(),
+            insecure: false,
+            json: false,
+            prefix: "s3wrk".into(),
+            prepare_first,
+            noclear,
+            cleanup_concurrency: 4,
+            transport: Transport::Http,
+        }
+    }
+
+    async fn timeout(run: impl std::future::Future<Output = i32>) -> i32 {
+        match tokio::time::timeout(Duration::from_secs(15), run).await {
+            Ok(code) => code,
+            Err(_) => panic!("HTTP transport test timed out"),
+        }
+    }
+
+    fn assert_no_nixl(hits: &[Hit]) {
+        for hit in hits {
+            for (name, _) in &hit.headers {
+                assert!(
+                    !name.starts_with("x-rustfs-nixl"),
+                    "{} {} sent {name}",
+                    hit.method,
+                    hit.path
+                );
+            }
+        }
+    }
+
+    fn assert_control_plane_hashes_its_body(hits: &[Hit]) {
+        let create = hits
+            .iter()
+            .find(|hit| hit.method == "PUT" && !hit.path.contains("/s3wrk/"))
+            .expect("CreateBucket");
+        let hash = header(create, "x-amz-content-sha256").unwrap();
+        assert_ne!(hash, wire::UNSIGNED_PAYLOAD);
+        assert_eq!(
+            hash,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        for hit in hits.iter().filter(|hit| hit.method == "POST") {
+            let hash = header(hit, "x-amz-content-sha256").unwrap();
+            assert_ne!(hash, wire::UNSIGNED_PAYLOAD);
+        }
+    }
+
+    fn assert_deleted(hits: &[Hit], size: u64, objects: u64) {
+        let deletes: Vec<_> = hits.iter().filter(|hit| hit.method == "POST").collect();
+        assert!(!deletes.is_empty(), "cleanup did not POST DeleteObjects");
+        let body = String::from_utf8_lossy(&deletes[0].body);
+        for index in 0..objects {
+            let key = object_key("s3wrk", size, index);
+            assert!(body.contains(&key), "delete body missing {key}: {body}");
+        }
+    }
+
+    fn object_hits(hits: &[Hit], method: &str) -> Vec<Hit> {
+        hits.iter()
+            .filter(|hit| hit.method == method && hit.path.contains("/s3wrk/"))
+            .cloned()
+            .collect()
+    }
+
+    fn header<'a>(hit: &'a Hit, name: &str) -> Option<&'a str> {
+        let mut values = hit
+            .headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str());
+        let first = values.next()?;
+        assert!(values.next().is_none(), "duplicate {name} on {hit:?}");
+        Some(first)
+    }
+
+    #[derive(Clone, Debug)]
+    struct Hit {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    struct Mock {
+        hits: Mutex<Vec<Hit>>,
+        get_body: Vec<u8>,
+    }
+
+    impl Mock {
+        fn new(object_size: usize, get_len: usize) -> Self {
+            let mut painted = vec![0u8; object_size.max(get_len).max(1)];
+            crate::engine::paint_payload(&mut painted);
+            painted.truncate(get_len);
+            Self {
+                hits: Mutex::new(Vec::new()),
+                get_body: painted,
+            }
+        }
+
+        fn hits(&self) -> Vec<Hit> {
+            self.hits.lock().unwrap().clone()
+        }
+
+        fn record(&self, hit: Hit) {
+            self.hits.lock().unwrap().push(hit);
+        }
+    }
+
+    async fn spawn(mock: &Arc<Mock>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = Arc::clone(mock);
+        drop(tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mock = Arc::clone(&mock);
+                drop(tokio::spawn(async move {
+                    if let Err(err) = serve_one(sock, &mock).await {
+                        eprintln!("mock http: {err}");
+                    }
+                }));
+            }
+        }));
+        port
+    }
+
+    async fn serve_one(mut sock: TcpStream, mock: &Mock) -> std::io::Result<()> {
+        let hit = read_request(&mut sock).await?;
+        let response = respond(mock, &hit);
+        mock.record(hit);
+        sock.write_all(&response).await?;
+        Ok(())
+    }
+
+    fn respond(mock: &Mock, hit: &Hit) -> Vec<u8> {
+        if hit.method == "GET" && hit.path.contains("/s3wrk/") {
+            return chunked(&mock.get_body);
+        }
+        if hit.method == "GET" {
+            return bytes_ok(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<IsTruncated>false</IsTruncated>
+<KeyCount>0</KeyCount>
+</ListBucketResult>"#,
+            );
+        }
+        empty_ok()
+    }
+
+    fn empty_ok() -> Vec<u8> {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    }
+
+    fn bytes_ok(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn chunked(body: &[u8]) -> Vec<u8> {
+        let mut out =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        out.extend_from_slice(format!("{:X}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n0\r\n\r\n");
+        out
+    }
+
+    async fn read_request(sock: &mut TcpStream) -> std::io::Result<Hit> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = read_some(sock, &mut tmp).await?;
+            if n == 0 {
+                return Err(std::io::Error::other("client closed before headers"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 2 * 1024 * 1024 {
+                return Err(std::io::Error::other("headers too large"));
+            }
+        };
+        let head = std::str::from_utf8(&buf[..header_end])
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split(' ');
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let path = target
+            .split_once('?')
+            .map(|(path, _)| path)
+            .unwrap_or(&target);
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = read_some(sock, &mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        Ok(Hit {
+            method,
+            path: path.to_string(),
+            headers,
+            body,
+        })
+    }
+
+    async fn read_some(sock: &mut TcpStream, tmp: &mut [u8]) -> std::io::Result<usize> {
+        match tokio::time::timeout(Duration::from_secs(5), sock.read(tmp)).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::other("read timed out")),
+        }
+    }
 }

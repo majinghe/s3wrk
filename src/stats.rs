@@ -1,5 +1,6 @@
 //! Counters and the report printed after a finished run.
 
+use crate::cli::Transport;
 use crate::wire::Outcome;
 use serde::Serialize;
 use std::time::Duration;
@@ -17,7 +18,10 @@ impl Tally {
     pub fn account_outcome(&mut self, outcome: &Outcome) {
         if outcome.is_success() {
             self.successful += 1;
-            self.rdma_receipts += 1;
+            // Only an RDMA `Success` carries a receipt. An HTTP transfer does not.
+            if outcome.had_receipt() {
+                self.rdma_receipts += 1;
+            }
             return;
         }
         self.failed += 1;
@@ -39,13 +43,25 @@ impl Tally {
 
 /// Exit status of a run that finished (init already succeeded).
 ///
-/// 2 when nothing carried an RDMA receipt, or any 2xx omitted
-/// `x-amz-rdma-reply`.
-pub fn finish_code(tally: &Tally) -> i32 {
-    if tally.rdma_receipts == 0 || tally.missing_reply_2xx > 0 {
-        2
-    } else {
-        0
+/// RDMA exits 2 when nothing carried an RDMA receipt, or any 2xx omitted
+/// `x-amz-rdma-reply`. HTTP does not use that rule: it exits 2 only when no
+/// transfer succeeded.
+pub fn finish_code(transport: Transport, tally: &Tally) -> i32 {
+    match transport {
+        Transport::Rdma => {
+            if tally.rdma_receipts == 0 || tally.missing_reply_2xx > 0 {
+                2
+            } else {
+                0
+            }
+        }
+        Transport::Http => {
+            if tally.successful == 0 {
+                2
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -60,6 +76,7 @@ pub struct LatencyReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub operation: String,
+    pub transport: String,
     pub size_bytes: u64,
     pub size: String,
     pub concurrency: usize,
@@ -78,6 +95,7 @@ pub struct Report {
 
 pub fn report(
     operation: &str,
+    transport: Transport,
     size_bytes: u64,
     concurrency: usize,
     elapsed: Duration,
@@ -99,6 +117,7 @@ pub fn report(
     };
     Report {
         operation: operation.to_string(),
+        transport: transport.as_str().to_string(),
         size_bytes,
         size: crate::size::format_bytes(size_bytes),
         concurrency,
@@ -117,7 +136,7 @@ pub fn report(
             p99_ms: ns_to_ms(percentile(&latency_ns, 99.0)),
             max_ms: ns_to_ms(latency_ns.last().copied().unwrap_or(0)),
         },
-        exit_code: finish_code(tally),
+        exit_code: finish_code(transport, tally),
     }
 }
 
@@ -125,6 +144,7 @@ pub fn format_text(report: &Report) -> String {
     format!(
         "\
 operation: {operation}
+transport: {transport}
 size: {size} ({size_bytes} bytes)
 concurrency: {concurrency}
 duration: {duration:.3} s
@@ -137,6 +157,7 @@ objects/s: {ops:.2}
 latency: p50 {p50:.3} ms  p90 {p90:.3} ms  p99 {p99:.3} ms  max {max:.3} ms
 ",
         operation = report.operation,
+        transport = report.transport,
         size = report.size,
         size_bytes = report.size_bytes,
         concurrency = report.concurrency,
@@ -215,7 +236,7 @@ mod tests {
         assert_eq!(none.successful, 0);
         assert_eq!(none.missing_reply_2xx, 1);
         assert_eq!(none.rdma_receipts, 0);
-        assert_eq!(finish_code(&none), 2);
+        assert_eq!(finish_code(Transport::Rdma, &none), 2);
 
         let mut mixed = Tally::default();
         mixed.account_outcome(&Outcome::Success { bytes: 4 });
@@ -225,14 +246,14 @@ mod tests {
         });
         assert_eq!(mixed.rdma_receipts, 1);
         assert_eq!(mixed.missing_reply_2xx, 1);
-        assert_eq!(finish_code(&mixed), 2);
+        assert_eq!(finish_code(Transport::Rdma, &mixed), 2);
 
         let mut ok = Tally::default();
         ok.account_outcome(&Outcome::Success { bytes: 4 });
         ok.account_transport_error();
         assert_eq!(ok.successful, 1);
         assert_eq!(ok.failed, 1);
-        assert_eq!(finish_code(&ok), 0);
+        assert_eq!(finish_code(Transport::Rdma, &ok), 0);
 
         let mut receipt_but_rejected = Tally::default();
         receipt_but_rejected.account_outcome(&Outcome::Rejected {
@@ -241,7 +262,37 @@ mod tests {
             reason: "transfer".into(),
         });
         assert_eq!(receipt_but_rejected.rdma_receipts, 1);
-        assert_eq!(finish_code(&receipt_but_rejected), 0);
+        assert_eq!(finish_code(Transport::Rdma, &receipt_but_rejected), 0);
+    }
+
+    #[test]
+    fn http_finish_does_not_require_a_receipt() {
+        use crate::wire::classify_http;
+
+        let mut ok = Tally::default();
+        let outcome = classify_http(200, 128, false, 128);
+        assert!(outcome.is_success());
+        assert!(!outcome.had_receipt());
+        ok.account_outcome(&outcome);
+        assert_eq!(ok.successful, 1);
+        assert_eq!(ok.rdma_receipts, 0);
+        assert_eq!(ok.missing_reply, 0);
+        assert_eq!(ok.missing_reply_2xx, 0);
+        assert_eq!(finish_code(Transport::Http, &ok), 0);
+        // The same tally is an RDMA failure: nothing carried a receipt.
+        assert_eq!(finish_code(Transport::Rdma, &ok), 2);
+
+        let mut short = Tally::default();
+        let bad = classify_http(200, 4, false, 128);
+        assert!(!bad.is_missing_reply());
+        short.account_outcome(&bad);
+        assert_eq!(short.successful, 0);
+        assert_eq!(short.missing_reply_2xx, 0);
+        assert_eq!(finish_code(Transport::Http, &short), 2);
+
+        let mut put = Tally::default();
+        put.account_outcome(&classify_http(200, 0, true, 128));
+        assert_eq!(finish_code(Transport::Http, &put), 0);
     }
 
     #[test]
@@ -258,6 +309,7 @@ mod tests {
         tally.account_outcome(&outcome);
         let report = report(
             "put",
+            Transport::Rdma,
             1_048_576,
             64,
             Duration::from_secs(1),
@@ -265,17 +317,36 @@ mod tests {
             vec![2_000_000],
         );
         assert_eq!(report.operation, "put");
+        assert_eq!(report.transport, "rdma");
         assert_eq!(report.concurrency, 64);
         assert!((report.throughput_mib_s - 1.0).abs() < 1e-9);
         assert!((report.objects_per_sec - 1.0).abs() < 1e-9);
         assert!((report.latency.p50_ms - 2.0).abs() < 1e-9);
         let text = format_text(&report);
         assert!(text.contains("operation: put"));
+        assert!(text.contains("transport: rdma"));
         assert!(text.contains("successful ops: 1"));
         assert!(text.contains("p50"));
         assert!(text.contains("MiB/s"));
         let json = format_json(&report);
+        assert!(json.contains("\"transport\": \"rdma\""));
         assert!(json.contains("\"missing_reply_2xx\""));
         assert!(json.contains("\"rdma_receipts\": 1"));
+
+        let mut http_tally = Tally::default();
+        http_tally.account_outcome(&crate::wire::classify_http(200, 32, true, 32));
+        let http_report = super::report(
+            "get",
+            Transport::Http,
+            32,
+            2,
+            Duration::from_secs(1),
+            &http_tally,
+            vec![1_000_000],
+        );
+        assert_eq!(http_report.transport, "http");
+        assert_eq!(http_report.exit_code, 0);
+        assert!(format_text(&http_report).contains("transport: http"));
+        assert!(format_json(&http_report).contains("\"transport\": \"http\""));
     }
 }

@@ -1,14 +1,18 @@
 # s3wrk
 
-`s3wrk` is a warp-style benchmark for [RustFS](https://github.com/rustfs/rustfs) S3-over-RDMA on NIXL/UCX. It signs an ordinary S3 request (SigV4, `UNSIGNED-PAYLOAD`) with an empty HTTP body and a registered host buffer. The RustFS server moves the object with NIXL; the HTTP body of a successful transfer stays empty.
+`s3wrk` is a warp-style benchmark for [RustFS](https://github.com/rustfs/rustfs). `--transport rdma` (the default) measures S3-over-RDMA on NIXL/UCX. `--transport http` runs the same client against plain HTTP S3, so the two paths can be compared on the same object sizes, keys, concurrency, and duration.
+
+`--transport rdma` signs an ordinary S3 request (SigV4, `UNSIGNED-PAYLOAD`) with an empty HTTP body and a registered host buffer. The RustFS server moves the object with NIXL; the HTTP body of a successful transfer stays empty. It never falls back to HTTP. A 2xx response without `x-amz-rdma-reply` is a failed operation.
 
 This is the RustFS NIXL path, the same one as `rc --data-transport rdma --rdma-backend nixl`. It is not MinIO AIStor. **`warp --rdma` speaks a different protocol and must not be used against this path.**
 
+`--transport http` does not initialize NIXL or UCX, and it does not need the `nixl` feature or an RDMA NIC. PUT sends the object bytes in the HTTP body from one pre-allocated buffer. GET reads the response body and counts the transfer only when the length matches the object size. Requests do not carry `x-rustfs-nixl-*` headers and do not require `x-amz-rdma-reply`. Data-path SigV4 still uses `UNSIGNED-PAYLOAD`, so HTTP mode does not add a per-request SHA-256 of the payload.
+
 The wire contract is the one in the RustFS operations guide: [S3-over-RDMA on NIXL/UCX](https://github.com/rustfs/rustfs/blob/main/docs/operations/nixl-s3-over-rdma.md). Buffer registration follows the native client in [rustfs/cli](https://github.com/rustfs/cli) (`docs/rdma-build.md`, `nixl/`).
 
-## What a request does
+## What an RDMA request does
 
-Each in-flight operation uses one registered DRAM window. Windows are sized to the next power of two that fits the object, with a 1 MiB minimum and a 64 MiB maximum, and are reused for the whole run. Payloads are generated in memory. No GPU is required.
+This section is `--transport rdma`. Each in-flight operation uses one registered DRAM window. Windows are sized to the next power of two that fits the object, with a 1 MiB minimum and a 64 MiB maximum, and are reused for the whole run. Payloads are generated in memory. No GPU is required.
 
 The client sends:
 
@@ -21,6 +25,20 @@ The client sends:
 A completed transfer responds with `x-amz-rdma-reply` (`200` for a full object, `206` for a range) and `x-amz-rdma-bytes-transferred`, and an empty body. If those reply headers are missing, RustFS silently serves a normal HTTP GET, and an empty-body PUT becomes a 0-byte write. `s3wrk` counts that as a failed operation. It never treats it as success and it never falls back to HTTP.
 
 Addressing is path-style. `--host` takes node data IPs (repeat the flag or separate them with commas), not a VIP. Requests round-robin across that list so each transfer is aimed at a node you named.
+
+## HTTP transport
+
+`--transport http` keeps the rest of the benchmark the same:
+
+- Object sizes up to 64 MiB, one request per object.
+- Keys are `{prefix}/{size}/{index:016}` (`--prefix` defaults to `s3wrk`), for example `s3wrk/4194304/0000000000000007`.
+- `--concurrent`, `--duration`, `--objects`, and `--host` round-robin match the RDMA run.
+- The reqwest pool uses the same settings. `pool_max_idle_per_host` is the larger of `--concurrent` and `--cleanup-concurrency`.
+- Data-path SigV4 uses `UNSIGNED-PAYLOAD`.
+- Bucket auto-create, `prepare`, `get --prepare`, and parallel cleanup (`--cleanup-concurrency`, `--noclear`) are unchanged. The summary is printed and flushed before cleanup.
+- The text and JSON summaries gain a `transport` field (`rdma` or `http`). Receipt counters stay in the summary; they are zero for HTTP.
+
+The [Run](#run) section has the matching commands. Add `--transport http` to any of them. `cargo build` without `--features nixl` can run that mode. `--transport rdma` on that binary still exits 1 before it opens a socket.
 
 ## Build on Linux
 
@@ -53,9 +71,9 @@ ulimit -l unlimited
 
 `scripts/build.sh` defaults `NIXL_PREFIX` to `/opt/nvidia/nvda_nixl`, forces `NIXL_NO_STUBS_FALLBACK=1`, and builds with `--features nixl`. A missing header or `libnixl.so` fails compilation. `NIXL_NO_STUBS_FALLBACK=1` without `--features nixl` also fails the build, so a production environment cannot silently produce a stub.
 
-`cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket. The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails.
+`cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket when `--transport rdma` is selected (the default). The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails. `--transport http` does not open NIXL, so that binary can still run an HTTP benchmark.
 
-`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including the default bucket, the 3000 `--objects` default, `--noclear`, and `--cleanup-concurrency`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup, reply-header handling, and the summary.
+`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including `--transport`, the default bucket, the 3000 `--objects` default, `--noclear`, and `--cleanup-concurrency`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup, reply-header handling, the summary, and `--transport http` against a mock HTTP server (`put`, `get`, `prepare`, `get --prepare`, and cleanup). Those tests check that HTTP mode does not send `x-rustfs-nixl-*`. RDMA still treats a missing `x-amz-rdma-reply` as a failure.
 
 Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
 
@@ -89,9 +107,13 @@ COMMON=(
 ./target/release/s3wrk put "${COMMON[@]}" --obj.size 1MiB
 ./target/release/s3wrk put "${COMMON[@]}" --obj.size 4MiB
 ./target/release/s3wrk put "${COMMON[@]}" --obj.size 64MiB
+
+# Same client, plain HTTP, no NIXL.
+./target/release/s3wrk put "${COMMON[@]}" --obj.size 4MiB --transport http
+./target/release/s3wrk get --prepare "${COMMON[@]}" --obj.size 4MiB --objects 1024 --transport http
 ```
 
-`prepare` writes a working set over RDMA. `get` reads it. `get --prepare` does both, and only the read is the measured report. Omit `--objects` to use the default working set of 3000. The examples below pass a smaller count.
+`prepare` writes a working set. `get` reads it. `get --prepare` does both, and only the read is the measured report. Omit `--objects` to use the default working set of 3000. The examples below pass a smaller count. They use `--transport rdma`, which is also the default when the flag is omitted. Add `--transport http` to run the same commands over plain HTTP.
 
 ```bash
 ./target/release/s3wrk prepare \
@@ -128,19 +150,19 @@ COMMON=(
 
 Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count. Post-run cleanup deletes that `{prefix}/{size}/` prefix, not the whole bucket.
 
-`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
+`--transport` is `rdma` or `http` (default `rdma`). It is accepted before the subcommand and on `put`, `get`, and `prepare`. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
 A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under `{prefix}/{size}/` after `put` and `get`. Do not point s3wrk at a bucket whose other keys share that prefix, unless `--noclear` is set.
 
 ## Summary and exit codes
 
-A finished run prints the operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures), throughput in MiB/s or GiB/s, objects/s, and latency p50/p90/p99/max.
+A finished run prints the transport (`rdma` or `http`), operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), throughput in MiB/s or GiB/s, objects/s, and latency p50/p90/p99/max. JSON includes `"transport": "rdma"` or `"transport": "http"` in addition to the existing fields. RDMA receipt counters are still printed; they stay at zero for HTTP.
 
 | Exit | When |
 |---|---|
-| 0 | At least one response carried an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. Individual non-2xx failures are still counted in the summary. |
-| 1 | Usage error, stub build, NIXL init failure, or the bucket could not be created. No benchmark traffic was sent. |
-| 2 | The run finished, but no operation had an RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. |
+| 0 | RDMA: at least one response carried an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. HTTP: at least one transfer succeeded. Individual failures are still counted in the summary. |
+| 1 | Usage error, stub build or NIXL init failure (`--transport rdma` only), or the bucket could not be created. No benchmark traffic was sent. |
+| 2 | RDMA: the run finished, but no operation had an RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. HTTP: the run finished with no successful transfer. HTTP does not use the receipt rule. |
 
 ## Tests
 

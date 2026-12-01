@@ -41,6 +41,34 @@ impl Endpoint {
     }
 }
 
+/// Data path. `rdma` never falls back to an HTTP body. `http` does not open NIXL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Transport {
+    #[default]
+    Rdma,
+    Http,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rdma => "rdma",
+            Self::Http => "http",
+        }
+    }
+
+    /// Only RDMA initializes NIXL/UCX. HTTP must not.
+    pub fn uses_nixl(self) -> bool {
+        matches!(self, Self::Rdma)
+    }
+}
+
+impl std::fmt::Display for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Put,
@@ -78,12 +106,14 @@ pub struct Invocation {
     pub insecure: bool,
     pub json: bool,
     pub prefix: String,
-    /// `get --prepare`: write the working set over RDMA, then time the reads.
+    /// `get --prepare`: write the working set, then time the reads.
     pub prepare_first: bool,
     /// Skip post-run deletion. `prepare` never deletes, even when this is false.
     pub noclear: bool,
     /// Parallel cleanup requests. Ignored when this run does not delete.
     pub cleanup_concurrency: usize,
+    /// `rdma` (default) or `http`. RDMA never falls back to an HTTP body.
+    pub transport: Transport,
 }
 
 impl Invocation {
@@ -122,23 +152,36 @@ where
 #[command(
     name = "s3wrk",
     version,
-    about = "Benchmark RustFS S3-over-RDMA on NIXL/UCX",
-    long_about = "Warp-style put and get against RustFS S3-over-RDMA (NIXL/UCX).\n\
+    about = "Benchmark RustFS S3 over RDMA/NIXL or plain HTTP",
+    long_about = "Warp-style put and get against RustFS.\n\
+--transport rdma (default) is S3-over-RDMA on NIXL/UCX and never falls back to HTTP.\n\
+--transport http sends the object bytes in the body and does not initialize NIXL.\n\
 Path-style addressing. Pass node data IPs to --host, not a VIP.\n\
 This is not MinIO warp --rdma."
 )]
 struct Cli {
+    /// Data path. `rdma` (default) registers NIXL memory and refuses an HTTP
+    /// fallback. `http` sends the object in the request body and does not
+    /// initialize NIXL.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "rdma|http",
+        default_value_t = Transport::Rdma,
+        global = true
+    )]
+    transport: Transport,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// PUT objects over RDMA until --duration elapses. An explicit --objects caps the run.
+    /// PUT objects until --duration elapses. An explicit --objects caps the run.
     Put(Common),
     /// GET a working set of --objects keys (default 3000), written by prepare or get --prepare.
     Get(GetArgs),
-    /// Write --objects keys over RDMA (default 3000). Not timed. A later get reads them.
+    /// Write --objects keys (default 3000). Not timed. A later get reads them.
     Prepare(Common),
 }
 
@@ -146,7 +189,7 @@ enum Command {
 struct GetArgs {
     #[command(flatten)]
     common: Common,
-    /// PUT the working set over RDMA before the measured GET.
+    /// PUT the working set before the measured GET.
     #[arg(long)]
     prepare: bool,
 }
@@ -167,7 +210,7 @@ struct Common {
     /// Object size: 1MiB, 4MiB, 64MiB, or a byte count. Maximum 64 MiB.
     #[arg(long = "obj.size", value_name = "SIZE")]
     obj_size: String,
-    /// In-flight RDMA operations, and registered windows.
+    /// In-flight operations. RDMA also registers this many host windows.
     #[arg(long, default_value_t = 1)]
     concurrent: usize,
     /// Measured run length, for example 60s, 5m, or 1h.
@@ -202,6 +245,7 @@ struct Common {
 }
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
+    let transport = cli.transport;
     let (op, common, prepare_first) = match cli.command {
         Command::Put(common) => (Op::Put, common, false),
         Command::Prepare(common) => (Op::Prepare, common, false),
@@ -270,6 +314,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         prepare_first,
         noclear: common.noclear,
         cleanup_concurrency: common.cleanup_concurrency,
+        transport,
     })
 }
 
@@ -473,6 +518,8 @@ mod tests {
         assert!(inv.objects.is_none());
         assert!(inv.json);
         assert!(!inv.prepare_first);
+        assert_eq!(inv.transport, Transport::Rdma);
+        assert!(inv.transport.uses_nixl());
     }
 
     #[test]
@@ -861,5 +908,75 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("--cleanup-concurrency"), "{err}");
+    }
+
+    fn host_args() -> Vec<&'static str> {
+        vec![
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+        ]
+    }
+
+    #[test]
+    fn transport_defaults_to_rdma_and_is_available_on_every_command() {
+        let mut args = vec!["s3wrk", "put"];
+        args.extend(host_args());
+        args.extend(["--objects", "1"]);
+        let inv = parse(&args);
+        assert_eq!(inv.transport, Transport::Rdma);
+        assert!(Transport::Rdma.uses_nixl());
+        assert!(!Transport::Http.uses_nixl());
+        assert_eq!(Transport::default(), Transport::Rdma);
+
+        let mut before = vec!["s3wrk", "--transport", "http", "put"];
+        before.extend(host_args());
+        before.extend(["--objects", "1"]);
+        assert_eq!(parse(&before).transport, Transport::Http);
+
+        let mut after = vec!["s3wrk", "get", "--prepare", "--transport", "http"];
+        after.extend(host_args());
+        after.extend(["--objects", "4"]);
+        let get = parse(&after);
+        assert_eq!(get.op, Op::Get);
+        assert!(get.prepare_first);
+        assert_eq!(get.transport, Transport::Http);
+        assert!(!get.transport.uses_nixl());
+
+        let mut prepare = vec!["s3wrk", "prepare", "--transport", "rdma"];
+        prepare.extend(host_args());
+        prepare.extend(["--objects", "4"]);
+        let prepared = parse(&prepare);
+        assert_eq!(prepared.op, Op::Prepare);
+        assert_eq!(prepared.transport, Transport::Rdma);
+
+        let mut big = vec!["s3wrk", "put", "--transport", "http"];
+        big.extend([
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "64MiB",
+            "--objects",
+            "1",
+        ]);
+        assert_eq!(parse(&big).object_size, 64 * 1024 * 1024);
+
+        let mut bad = vec!["s3wrk", "put", "--transport", "grpc"];
+        bad.extend(host_args());
+        let err = from_args(bad).unwrap_err();
+        assert!(err.contains("rdma") && err.contains("http"), "{err}");
     }
 }

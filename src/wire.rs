@@ -27,6 +27,8 @@ pub fn dram_buffer(addr: u64, len: u64) -> Result<String, String> {
 pub enum Outcome {
     /// `x-amz-rdma-reply` matched the HTTP status and the byte count matched.
     Success { bytes: u64 },
+    /// HTTP transport moved the object. This is not an RDMA receipt.
+    Http { bytes: u64 },
     /// The receipt header was absent. Not a successful transfer.
     MissingReply { status: u16, body_len: u64 },
     /// The header was present (or duplicated) but the transfer is not usable.
@@ -39,13 +41,13 @@ pub enum Outcome {
 
 impl Outcome {
     pub fn is_success(&self) -> bool {
-        matches!(self, Self::Success { .. })
+        matches!(self, Self::Success { .. } | Self::Http { .. })
     }
 
     pub fn had_receipt(&self) -> bool {
         match self {
             Self::Success { .. } => true,
-            Self::MissingReply { .. } => false,
+            Self::Http { .. } | Self::MissingReply { .. } => false,
             Self::Rejected { had_receipt, .. } => *had_receipt,
         }
     }
@@ -137,6 +139,32 @@ pub fn classify(
     }
 
     Outcome::Success { bytes: moved }
+}
+
+/// Classify one HTTP-transport response. Receipt headers are ignored.
+///
+/// A PUT succeeds on HTTP 200; the bytes counted are the object size the
+/// client sent. A GET succeeds only when the drained body has that length.
+/// Neither case is an RDMA receipt, and a 2xx without `x-amz-rdma-reply` is
+/// not a missing-reply failure.
+pub fn classify_http(status: u16, body_len: u64, put: bool, expected_bytes: u64) -> Outcome {
+    if status != 200 {
+        return Outcome::Rejected {
+            status,
+            had_receipt: false,
+            reason: format!("HTTP {status}, body {body_len} bytes"),
+        };
+    }
+    if !put && body_len != expected_bytes {
+        return Outcome::Rejected {
+            status,
+            had_receipt: false,
+            reason: format!("HTTP body {body_len} bytes, expected {expected_bytes}"),
+        };
+    }
+    Outcome::Http {
+        bytes: if put { expected_bytes } else { body_len },
+    }
 }
 
 fn single(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
@@ -263,6 +291,51 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn http_transport_ignores_receipt_headers() {
+        let headers = map(&[
+            ("x-amz-rdma-reply", "200"),
+            ("x-amz-rdma-bytes-transferred", "4"),
+        ]);
+        // The HTTP classifier does not read headers. A full GET body is success
+        // with or without a receipt, and it is not a missing-reply outcome.
+        let _ = headers;
+        let got = classify_http(200, 128, false, 128);
+        assert_eq!(got, Outcome::Http { bytes: 128 });
+        assert!(got.is_success());
+        assert!(!got.is_missing_reply());
+        assert!(!got.had_receipt());
+
+        let put = classify_http(200, 0, true, 128);
+        assert_eq!(put, Outcome::Http { bytes: 128 });
+        assert!(!put.is_missing_reply());
+        assert!(!put.had_receipt());
+
+        // A PUT response body is not the object. Length is not required to match.
+        assert_eq!(
+            classify_http(200, 40, true, 128),
+            Outcome::Http { bytes: 128 }
+        );
+
+        let short = classify_http(200, 4, false, 128);
+        assert!(!short.is_success());
+        assert!(!short.is_missing_reply());
+        assert!(!short.is_2xx_missing_reply());
+        assert!(matches!(
+            short,
+            Outcome::Rejected {
+                had_receipt: false,
+                status: 200,
+                ..
+            }
+        ));
+
+        let missing = classify_http(404, 0, false, 128);
+        assert!(!missing.is_success());
+        assert!(!missing.is_missing_reply());
+        assert!(!missing.had_receipt());
     }
 
     #[test]
