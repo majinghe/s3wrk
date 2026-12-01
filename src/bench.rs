@@ -42,6 +42,13 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         crate::size::format_bytes(invocation.window)
     );
 
+    // Control-plane calls carry no NIXL headers. The bucket has to exist
+    // before prepare, put, or get sends a data request.
+    if let Err(err) = crate::s3api::ensure_bucket(&client, &invocation).await {
+        eprintln!("s3wrk: {err}");
+        return 1;
+    }
+
     let mut windows = parts.windows;
     if invocation.prepare_first {
         let (code, returned, report) = phase(
@@ -61,8 +68,9 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         .await;
         windows = returned;
         if invocation.op == Op::Prepare || code != 0 {
-            emit(&invocation, &report);
-            return code;
+            // get --prepare still removes what it wrote when the timed read
+            // never starts. Standalone prepare does not reach this branch.
+            return finish(&invocation, &client, &report).await;
         }
         eprintln!(
             "s3wrk: prepared {} objects over RDMA",
@@ -99,7 +107,7 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
             cycle: invocation.objects,
         },
     };
-    let (code, _windows, report) = phase(
+    let (_code, _windows, report) = phase(
         &invocation,
         &parts.agent_name,
         &parts.metadata_b64,
@@ -108,8 +116,33 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         phase_spec,
     )
     .await;
-    emit(&invocation, &report);
-    code
+    finish(&invocation, &client, &report).await
+}
+
+/// Deletion runs after `phase` has frozen the measured interval, so it is
+/// not part of duration, throughput, or latency. The summary is printed after
+/// that, and cleanup logs stay on stderr.
+async fn finish(invocation: &Invocation, client: &reqwest::Client, report: &stats::Report) -> i32 {
+    if invocation.clears_objects() {
+        let prefix = crate::cli::object_prefix(&invocation.prefix, invocation.object_size);
+        match crate::s3api::clear_run(client, invocation).await {
+            Ok(cleanup) => {
+                eprintln!(
+                    "s3wrk: cleaned {} objects from {}/{}",
+                    cleanup.deleted, invocation.bucket, prefix
+                );
+                if cleanup.failed > 0 {
+                    eprintln!(
+                        "s3wrk: cleanup could not delete {} objects from {}/{}",
+                        cleanup.failed, invocation.bucket, prefix
+                    );
+                }
+            }
+            Err(err) => eprintln!("s3wrk: cleanup failed: {err}"),
+        }
+    }
+    emit(invocation, report);
+    report.exit_code
 }
 
 struct Phase {
@@ -269,12 +302,14 @@ async fn execute(
     let signed = sigv4::sign(&SignInput {
         method: if shared.put { "PUT" } else { "GET" },
         canonical_uri: &uri,
+        query: &[],
         host: &endpoint.host_header(),
         region: &shared.region,
         access_key: &shared.access_key,
         secret_key: &shared.secret_key,
         headers: &refs,
         now: std::time::SystemTime::now(),
+        payload_hash: None,
     })?;
 
     let method = if shared.put {

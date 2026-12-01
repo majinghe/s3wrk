@@ -78,6 +78,16 @@ pub struct Invocation {
     pub prefix: String,
     /// `get --prepare`: write the working set over RDMA, then time the reads.
     pub prepare_first: bool,
+    /// Skip post-run deletion. `prepare` never deletes, even when this is false.
+    pub noclear: bool,
+}
+
+impl Invocation {
+    /// `put` and `get` delete `{prefix}/{size}/` after the measured run.
+    /// Standalone `prepare` leaves that set for a later `get`.
+    pub fn clears_objects(&self) -> bool {
+        !self.noclear && self.op != Op::Prepare
+    }
 }
 
 pub fn from_env() -> Result<Invocation, String> {
@@ -147,8 +157,9 @@ struct Common {
     access_key: Option<String>,
     #[arg(long = "secret-key")]
     secret_key: Option<String>,
+    /// Bucket name. Defaults to `s3wrk-rustfs-bench`, or `S3WRK_BUCKET` when set.
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     /// Object size: 1MiB, 4MiB, 64MiB, or a byte count. Maximum 64 MiB.
     #[arg(long = "obj.size", value_name = "SIZE")]
     obj_size: String,
@@ -175,6 +186,9 @@ struct Common {
     /// Key prefix shared by prepare and get.
     #[arg(long, default_value = "s3wrk")]
     prefix: String,
+    /// Leave objects in place after put or get. prepare never deletes its set.
+    #[arg(long)]
+    noclear: bool,
 }
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
@@ -199,9 +213,8 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
     if common.concurrent == 0 {
         return Err("--concurrent must be at least 1".into());
     }
-    if common.bucket.is_empty() || common.bucket.contains('/') {
-        return Err("--bucket must be a single path segment".into());
-    }
+    let env_bucket = std::env::var("S3WRK_BUCKET").ok();
+    let bucket = bucket_from(common.bucket.as_deref(), env_bucket.as_deref())?;
     if common.prefix.is_empty() {
         return Err("--prefix must not be empty".into());
     }
@@ -249,7 +262,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         endpoints,
         access_key,
         secret_key,
-        bucket: common.bucket,
+        bucket,
         object_size,
         window: size::window_bytes(object_size),
         concurrent: common.concurrent,
@@ -260,6 +273,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         json: common.json,
         prefix: common.prefix,
         prepare_first,
+        noclear: common.noclear,
     })
 }
 
@@ -370,9 +384,32 @@ fn required_secret(flag: Option<String>, env_vars: &[&str], name: &str) -> Resul
     Err(format!("{name} is required"))
 }
 
+/// Default bucket when `--bucket` and `S3WRK_BUCKET` are both absent.
+pub const DEFAULT_BUCKET: &str = "s3wrk-rustfs-bench";
+
+/// Directory of every key this run creates or reads.
+pub fn object_prefix(prefix: &str, size: u64) -> String {
+    format!("{prefix}/{size}/")
+}
+
 /// Object key shared by prepare, put, and get.
 pub fn object_key(prefix: &str, size: u64, index: u64) -> String {
-    format!("{prefix}/{size}/{index:016}")
+    format!("{}{index:016}", object_prefix(prefix, size))
+}
+
+/// `--bucket` wins, then `S3WRK_BUCKET`, then [`DEFAULT_BUCKET`].
+pub fn bucket_from(flag: Option<&str>, env: Option<&str>) -> Result<String, String> {
+    let raw = if let Some(flag) = flag {
+        flag.to_string()
+    } else if let Some(env) = env.filter(|value| !value.is_empty()) {
+        env.to_string()
+    } else {
+        DEFAULT_BUCKET.to_string()
+    };
+    if raw.is_empty() || raw.contains('/') {
+        return Err("--bucket must be a single path segment".into());
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]
@@ -528,5 +565,108 @@ mod tests {
         assert_eq!(inv.duration, Some(Duration::from_secs(60)));
         assert_eq!(inv.window, 64 * 1024 * 1024);
         assert_eq!(inv.concurrent, 1);
+        assert!(!inv.noclear);
+        assert!(inv.clears_objects());
+    }
+
+    #[test]
+    fn bucket_defaults_to_s3wrk_rustfs_bench() {
+        assert_eq!(bucket_from(None, None).unwrap(), "s3wrk-rustfs-bench");
+        assert_eq!(DEFAULT_BUCKET, "s3wrk-rustfs-bench");
+        assert_eq!(bucket_from(None, Some("from-env")).unwrap(), "from-env");
+        assert_eq!(
+            bucket_from(Some("from-flag"), Some("from-env")).unwrap(),
+            "from-flag"
+        );
+        // An empty env value is unset, not a bucket name.
+        assert_eq!(bucket_from(None, Some("")).unwrap(), DEFAULT_BUCKET);
+        assert!(bucket_from(Some(""), None).is_err());
+        assert!(bucket_from(Some("a/b"), None).is_err());
+
+        let inv = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+        ]);
+        let expected = std::env::var("S3WRK_BUCKET")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_BUCKET.to_string());
+        assert_eq!(inv.bucket, expected);
+        assert_eq!(object_prefix("s3wrk", 1_048_576), "s3wrk/1048576/");
+        assert!(object_key("s3wrk", 1_048_576, 2).starts_with("s3wrk/1048576/"));
+    }
+
+    #[test]
+    fn noclear_parsing_and_who_deletes() {
+        let put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+            "--noclear",
+        ]);
+        assert!(put.noclear);
+        assert!(!put.clears_objects());
+
+        let get = parse(&[
+            "s3wrk",
+            "get",
+            "--prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "4",
+        ]);
+        assert!(!get.noclear);
+        assert!(get.prepare_first);
+        assert!(get.clears_objects());
+
+        let prepare = parse(&[
+            "s3wrk",
+            "prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "4",
+        ]);
+        assert_eq!(prepare.op, Op::Prepare);
+        assert!(!prepare.noclear);
+        assert!(!prepare.clears_objects());
     }
 }

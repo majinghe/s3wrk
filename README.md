@@ -55,13 +55,19 @@ ulimit -l unlimited
 
 `cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket. The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails.
 
-`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing, size and duration parsing, the window size class, SigV4, reply-header handling, and the summary.
+`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including the default bucket and `--noclear`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, reply-header handling, and the summary.
 
 Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
 
 ## Run
 
-The bucket must already exist. `s3wrk` does not create or delete it. Credentials may be passed as flags or as `S3WRK_ACCESS_KEY` / `AWS_ACCESS_KEY_ID` and `S3WRK_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`. `S3WRK_HOST` is the fallback for `--host`.
+Credentials may be passed as flags or as `S3WRK_ACCESS_KEY` / `AWS_ACCESS_KEY_ID` and `S3WRK_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`. `S3WRK_HOST` is the fallback for `--host`.
+
+`--bucket` defaults to `s3wrk-rustfs-bench`. `S3WRK_BUCKET` is used when the flag is omitted. Before `put`, `get`, or `prepare`, s3wrk sends a signed path-style `PUT /<bucket>` (CreateBucket) to the first host. That call is ordinary HTTP: it does not carry NIXL headers. HTTP 200 (any 2xx) and HTTP 409 `BucketAlreadyOwnedByYou` or `BucketAlreadyExists` are success. Any other response stops the run before benchmark traffic.
+
+After `put` or `get` finishes, s3wrk lists `{prefix}/{size}/` with ListObjectsV2 and deletes those keys in batches of up to 1000 (`POST /<bucket>?delete`, with `Content-MD5` and the SHA-256 payload hash). A failed batch falls back to one `DELETE` per key. Cleanup still runs when some operations failed. It is not included in the measured duration, throughput, or latency. A line on stderr reports the count (`s3wrk: cleaned N objects from s3wrk-rustfs-bench/s3wrk/...`), so `--json` on stdout stays valid JSON. `--noclear` leaves the objects in place. A cleanup error is printed to stderr and does not change the benchmark exit code.
+
+`prepare` never deletes the working set it writes. `get --prepare` deletes that set after the timed GET, unless `--noclear` is set. A standalone `get` also deletes the keys it read, so pass `--noclear` when a later run must see the same objects.
 
 Objects larger than 64 MiB are rejected: one request maps to one registered window.
 
@@ -73,7 +79,7 @@ COMMON=(
   --host "$HOSTS"
   --access-key "$AWS_ACCESS_KEY_ID"
   --secret-key "$AWS_SECRET_ACCESS_KEY"
-  --bucket s3wrk-bench
+  --bucket s3wrk-rustfs-bench
   --concurrent 64
   --duration 60s
 )
@@ -90,7 +96,7 @@ COMMON=(
   --host "$HOSTS" \
   --access-key "$AWS_ACCESS_KEY_ID" \
   --secret-key "$AWS_SECRET_ACCESS_KEY" \
-  --bucket s3wrk-bench \
+  --bucket s3wrk-rustfs-bench \
   --obj.size 4MiB \
   --objects 1024 \
   --concurrent 64
@@ -99,7 +105,7 @@ COMMON=(
   --host "$HOSTS" \
   --access-key "$AWS_ACCESS_KEY_ID" \
   --secret-key "$AWS_SECRET_ACCESS_KEY" \
-  --bucket s3wrk-bench \
+  --bucket s3wrk-rustfs-bench \
   --obj.size 4MiB \
   --objects 1024 \
   --concurrent 64 \
@@ -109,18 +115,18 @@ COMMON=(
   --host 10.0.1.11:9000 \
   --access-key "$AWS_ACCESS_KEY_ID" \
   --secret-key "$AWS_SECRET_ACCESS_KEY" \
-  --bucket s3wrk-bench \
+  --bucket s3wrk-rustfs-bench \
   --obj.size 64MiB \
   --objects 256 \
   --concurrent 64 \
   --duration 60s
 ```
 
-`--objects` without `--duration` is a fixed-count run (that many PUTs, or that many GETs of the prepared set). With `--duration`, `--objects` is the working-set size for GET and the operation cap for PUT. Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count.
+`--objects` without `--duration` is a fixed-count run (that many PUTs, or that many GETs of the prepared set). With `--duration`, `--objects` is the working-set size for GET and the operation cap for PUT. Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count. Post-run cleanup deletes that `{prefix}/{size}/` prefix, not the whole bucket.
 
-`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON.
+`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON. `--noclear` skips the deletion after `put` and `get`. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
-A missing receipt on PUT may already have stored a 0-byte object. Point the tool at a bucket you can throw away.
+A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under `{prefix}/{size}/` after `put` and `get`. Do not point s3wrk at a bucket whose other keys share that prefix, unless `--noclear` is set.
 
 ## Summary and exit codes
 
@@ -129,7 +135,7 @@ A finished run prints the operation, object size, concurrency, measured duration
 | Exit | When |
 |---|---|
 | 0 | At least one response carried an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. Individual non-2xx failures are still counted in the summary. |
-| 1 | Usage error, stub build, or NIXL init failure. No benchmark traffic was sent. |
+| 1 | Usage error, stub build, NIXL init failure, or the bucket could not be created. No benchmark traffic was sent. |
 | 2 | The run finished, but no operation had an RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. |
 
 ## Tests

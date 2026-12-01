@@ -18,6 +18,7 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 hmac = "0.12"
 http = "1"
+md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

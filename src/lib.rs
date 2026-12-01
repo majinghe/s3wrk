@@ -9,6 +9,7 @@
 pub mod bench;
 pub mod cli;
 pub mod engine;
+pub mod s3api;
 pub mod sigv4;
 pub mod size;
 pub mod stats;
