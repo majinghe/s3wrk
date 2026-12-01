@@ -1,0 +1,35 @@
+[package]
+name = "s3wrk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Benchmark RustFS S3-over-RDMA on NIXL/UCX"
+readme = "README.md"
+repository = "https://github.com/majinghe/s3wrk"
+publish = false
+
+[[bin]]
+name = "s3wrk"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+hmac = "0.12"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+# Same nixl-sys revision RustFS uses for the NIXL 1.5.2 C API
+# (https://github.com/houseme/nixl). Optional: `cargo test` does not link it.
+# scripts/build.sh enables the feature and sets NIXL_NO_STUBS_FALLBACK=1.
+[target.'cfg(target_os = "linux")'.dependencies]
+nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b67e55aed092413d16fb41", optional = true }
+
+[features]
+default = []
+nixl = ["dep:nixl-sys"]
