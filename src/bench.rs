@@ -127,8 +127,9 @@ async fn drive(
         return 1;
     }
 
+    let mut prepared = Vec::new();
     if invocation.prepare_first {
-        let (code, returned, report, issued) = phase(
+        let (code, returned, report, created) = phase(
             &invocation,
             &client,
             &mode,
@@ -138,7 +139,7 @@ async fn drive(
                 put: true,
                 limit: invocation.objects,
                 duration: None,
-                cycle: None,
+                keys: ReadSet::Sequential,
             },
         )
         .await;
@@ -146,9 +147,10 @@ async fn drive(
         if invocation.op == Op::Prepare || code != 0 {
             // get --prepare still removes what it wrote when the timed read
             // never starts. Standalone prepare does not reach this branch.
-            let known = issued.min(invocation.objects.unwrap_or(issued));
-            return finish(&invocation, &client, &report, known).await;
+            // Only indices that landed are deleted; failed PUTs are not keys.
+            return finish(&invocation, &client, &report, &created).await;
         }
+        prepared = created;
         let via = match invocation.transport {
             Transport::Rdma => "RDMA",
             Transport::Http => "HTTP",
@@ -165,7 +167,7 @@ async fn drive(
             put: true,
             limit: invocation.objects,
             duration: None,
-            cycle: None,
+            keys: ReadSet::Sequential,
         },
         Op::Put => Phase {
             name: "put",
@@ -174,26 +176,51 @@ async fn drive(
             // 3000 must not stop a timed put early.
             limit: invocation.objects,
             duration: invocation.duration,
-            cycle: None,
+            keys: ReadSet::Sequential,
         },
-        Op::Get => Phase {
-            name: "get",
-            put: false,
-            // A duration run cycles the prepared set. A counted run performs
-            // exactly --objects reads.
-            limit: if invocation.duration.is_some() {
+        Op::Get => {
+            // After `get --prepare`, read and later delete only the keys that
+            // were stored. A standalone get still cycles the configured
+            // working set; cleanup discovers those objects by listing.
+            let keys = if invocation.prepare_first {
+                read_set_from_prepared(&prepared)
+            } else {
+                ReadSet::Modulus(invocation.objects.unwrap_or(0))
+            };
+            let limit = if invocation.duration.is_some() {
                 None
             } else {
-                invocation.objects
-            },
-            duration: invocation.duration,
-            cycle: invocation.objects,
-        },
+                Some(keys.len())
+            };
+            Phase {
+                name: "get",
+                put: false,
+                limit,
+                duration: invocation.duration,
+                keys,
+            }
+        }
     };
-    let (_code, _windows, report, issued) =
+    let (_code, _windows, report, created) =
         phase(&invocation, &client, &mode, windows, phase_spec).await;
-    let known = crate::s3api::known_key_count(invocation.op, invocation.objects, issued);
-    finish(&invocation, &client, &report, known).await
+    // Prepared keys, not every GET that was attempted. Standalone get passes
+    // an empty list and deletes whatever the prefix list returns.
+    let cleanup_keys: &[u64] = match invocation.op {
+        Op::Put => &created,
+        Op::Get => &prepared,
+        Op::Prepare => &[],
+    };
+    finish(&invocation, &client, &report, cleanup_keys).await
+}
+
+/// `0..n` stays a modulus. A partial prepare keeps the exact indices so get
+/// does not request keys that were never written.
+fn read_set_from_prepared(indices: &[u64]) -> ReadSet {
+    let indices = crate::s3api::normalize_indices(indices);
+    match crate::s3api::dense_prefix_len(&indices) {
+        Some(n) => ReadSet::Modulus(n),
+        None => ReadSet::Indices(indices),
+    }
 }
 
 /// The measured interval is already frozen inside `phase`. The summary is
@@ -203,7 +230,7 @@ async fn finish(
     invocation: &Invocation,
     client: &reqwest::Client,
     report: &stats::Report,
-    known_keys: u64,
+    created: &[u64],
 ) -> i32 {
     emit(invocation, report);
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -216,7 +243,7 @@ async fn finish(
             conc = invocation.cleanup_concurrency,
         );
         let started = Instant::now();
-        match crate::s3api::clear_run(client, invocation, known_keys).await {
+        match crate::s3api::clear_run(client, invocation, created).await {
             Ok(cleanup) => {
                 let secs = started.elapsed().as_secs_f64();
                 eprintln!(
@@ -241,7 +268,46 @@ struct Phase {
     put: bool,
     limit: Option<u64>,
     duration: Option<std::time::Duration>,
-    cycle: Option<u64>,
+    keys: ReadSet,
+}
+
+/// Which object index an issued operation uses.
+///
+/// Puts and prepares mint a fresh index per attempt. Gets cycle a set that
+/// already exists. An empty set issues nothing, so a prepare that stored no
+/// objects cannot turn into a flood of GETs.
+enum ReadSet {
+    Sequential,
+    /// `issued % n`. `0` means there is nothing to read.
+    Modulus(u64),
+    Indices(Vec<u64>),
+}
+
+impl ReadSet {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Sequential => 0,
+            Self::Modulus(n) => *n,
+            Self::Indices(keys) => keys.len() as u64,
+        }
+    }
+
+    fn has_keys(&self) -> bool {
+        match self {
+            Self::Sequential => true,
+            Self::Modulus(0) => false,
+            Self::Modulus(_) => true,
+            Self::Indices(keys) => !keys.is_empty(),
+        }
+    }
+
+    fn object_index(&self, issued: u64) -> u64 {
+        match self {
+            Self::Sequential => issued,
+            Self::Modulus(n) => issued % (*n).max(1),
+            Self::Indices(keys) => keys[(issued as usize) % keys.len().max(1)],
+        }
+    }
 }
 
 fn emit(invocation: &Invocation, report: &stats::Report) {
@@ -269,7 +335,7 @@ async fn phase(
     mode: &Mode,
     windows: Vec<Window>,
     spec: Phase,
-) -> (i32, Vec<Window>, stats::Report, u64) {
+) -> (i32, Vec<Window>, stats::Report, Vec<u64>) {
     let started = Instant::now();
     let shared = Arc::new(Shared {
         endpoints: invocation.endpoints.clone(),
@@ -283,7 +349,7 @@ async fn phase(
         mode: mode.clone(),
         put: spec.put,
         limit: spec.limit,
-        cycle: spec.cycle,
+        keys: spec.keys,
         deadline: spec.duration.map(|duration| started + duration),
         issued: AtomicU64::new(0),
         successful: AtomicU64::new(0),
@@ -305,10 +371,14 @@ async fn phase(
         joins.push(tokio::spawn(async move { worker(shared, window).await }));
     }
     let mut windows = Vec::with_capacity(joins.len());
+    let mut created = Vec::new();
     for join in joins {
         match join.await {
-            Ok(Some(window)) => windows.push(window),
-            Ok(None) => {}
+            Ok((Some(window), keys)) => {
+                windows.push(window);
+                created.extend(keys);
+            }
+            Ok((None, keys)) => created.extend(keys),
             Err(err) => eprintln!("s3wrk: worker stopped: {err}"),
         }
     }
@@ -335,22 +405,24 @@ async fn phase(
         &tally,
         latencies,
     );
-    let issued = shared.issued.load(Ordering::Relaxed);
-    (report.exit_code, windows, report, issued)
+    (report.exit_code, windows, report, created)
 }
 
-async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> Option<Window> {
+async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> (Option<Window>, Vec<u64>) {
+    // Local to the worker. Failures are not recorded, so a 503 storm does not
+    // allocate an index per attempt. Only a successful PUT/prepare is a key.
+    let mut created = Vec::new();
     while let Some(index) = shared.next_index() {
         let started = Instant::now();
-        let key_index = match shared.cycle {
-            Some(set) if set > 0 => index % set,
-            _ => index,
-        };
+        let key_index = shared.keys.object_index(index);
         let endpoint = shared.endpoints[index as usize % shared.endpoints.len()].clone();
         let origin = endpoint.origin();
         let key = object_key(&shared.prefix, shared.object_size, key_index);
         match execute(&shared, window.as_mut(), &endpoint, &key).await {
             Ok(outcome) => {
+                if shared.put && outcome.is_success() {
+                    created.push(key_index);
+                }
                 let elapsed = started.elapsed().as_nanos() as u64;
                 shared.record(outcome, elapsed, &origin, &key);
             }
@@ -365,7 +437,7 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> Option<Windo
             }
         }
     }
-    window
+    (window, created)
 }
 
 async fn execute(
@@ -568,7 +640,7 @@ struct Shared {
     mode: Mode,
     put: bool,
     limit: Option<u64>,
-    cycle: Option<u64>,
+    keys: ReadSet,
     deadline: Option<Instant>,
     issued: AtomicU64,
     successful: AtomicU64,
@@ -582,6 +654,9 @@ struct Shared {
 
 impl Shared {
     fn next_index(&self) -> Option<u64> {
+        if !self.keys.has_keys() {
+            return None;
+        }
         if let Some(deadline) = self.deadline {
             if Instant::now() >= deadline {
                 return None;
@@ -934,6 +1009,94 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn http_put_cleanup_deletes_only_keys_that_survived_http_503() {
+        // More failures than one DeleteObjects batch, and the successes are
+        // not `0..n`. Cleanup used to walk every attempted index.
+        let attempts = 10_000u64;
+        let ok = [7u64, 100, 2_500, 8_000, 9_999];
+        let mock = Arc::new(Mock::failing_puts(8, 8, &ok));
+        let port = spawn(&mock).await;
+        let code = timeout_in(
+            Duration::from_secs(60),
+            run_http(http_inv(&[port], Op::Put, 8, attempts, 16, false, false)),
+        )
+        .await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        assert_eq!(object_hits(&hits, "PUT").len(), attempts as usize);
+        let mut want: Vec<_> = ok
+            .iter()
+            .map(|index| object_key("s3wrk", 8, *index))
+            .collect();
+        want.sort();
+        assert_eq!(deleted_keys(&hits), want);
+        let posts = hits.iter().filter(|hit| hit.method == "POST").count();
+        assert_eq!(
+            posts, 1,
+            "failed attempts were expanded into extra delete batches"
+        );
+        let lists = hits
+            .iter()
+            .filter(|hit| hit.method == "GET" && !hit.path.contains("/s3wrk/"))
+            .count();
+        assert!(lists < 50, "list fan-out was {lists}, not a short probe");
+    }
+
+    #[tokio::test]
+    async fn http_get_prepare_reads_and_deletes_only_keys_that_were_written() {
+        let attempts = 1_000u64;
+        let ok = [2u64, 50, 900];
+        let mock = Arc::new(Mock::failing_puts(8, 8, &ok));
+        let port = spawn(&mock).await;
+        let code = timeout_in(
+            Duration::from_secs(60),
+            run_http(http_inv(&[port], Op::Get, 8, attempts, 8, true, false)),
+        )
+        .await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        assert_eq!(object_hits(&hits, "PUT").len(), attempts as usize);
+        let mut got: Vec<u64> = object_hits(&hits, "GET")
+            .iter()
+            .filter_map(|hit| path_index(&hit.path))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, ok.to_vec());
+        let mut want: Vec<_> = ok
+            .iter()
+            .map(|index| object_key("s3wrk", 8, *index))
+            .collect();
+        want.sort();
+        assert_eq!(deleted_keys(&hits), want);
+        assert!(hits.iter().filter(|hit| hit.method == "POST").count() <= 1);
+    }
+
+    #[tokio::test]
+    async fn http_get_prepare_with_no_stored_keys_does_not_walk_the_missing_set() {
+        let attempts = 1_000u64;
+        let mock = Arc::new(Mock::failing_puts(8, 8, &[]));
+        let port = spawn(&mock).await;
+        let code = timeout_in(
+            Duration::from_secs(60),
+            run_http(http_inv(&[port], Op::Get, 8, attempts, 8, true, false)),
+        )
+        .await;
+        assert_eq!(code, 2);
+        let hits = mock.hits();
+        assert_eq!(object_hits(&hits, "PUT").len(), attempts as usize);
+        assert!(
+            object_hits(&hits, "GET").is_empty(),
+            "get targeted keys that were not written"
+        );
+        assert!(
+            hits.iter().all(|hit| hit.method != "POST"),
+            "cleanup deleted indices that were never created"
+        );
+    }
+
     fn http_inv(
         ports: &[u16],
         op: Op,
@@ -974,7 +1137,11 @@ mod tests {
     }
 
     async fn timeout(run: impl std::future::Future<Output = i32>) -> i32 {
-        match tokio::time::timeout(Duration::from_secs(15), run).await {
+        timeout_in(Duration::from_secs(15), run).await
+    }
+
+    async fn timeout_in(limit: Duration, run: impl std::future::Future<Output = i32>) -> i32 {
+        match tokio::time::timeout(limit, run).await {
             Ok(code) => code,
             Err(_) => panic!("HTTP transport test timed out"),
         }
@@ -1049,6 +1216,9 @@ mod tests {
     struct Mock {
         hits: Mutex<Vec<Hit>>,
         get_body: Vec<u8>,
+        /// When set, object PUTs whose index is absent return HTTP 503.
+        /// `None` means every PUT succeeds.
+        put_ok: Option<std::collections::HashSet<u64>>,
     }
 
     impl Mock {
@@ -1059,7 +1229,14 @@ mod tests {
             Self {
                 hits: Mutex::new(Vec::new()),
                 get_body: painted,
+                put_ok: None,
             }
+        }
+
+        fn failing_puts(object_size: usize, get_len: usize, ok: &[u64]) -> Self {
+            let mut mock = Self::new(object_size, get_len);
+            mock.put_ok = Some(ok.iter().copied().collect());
+            mock
         }
 
         fn hits(&self) -> Vec<Hit> {
@@ -1112,11 +1289,52 @@ mod tests {
 </ListBucketResult>"#,
             );
         }
+        if hit.method == "PUT"
+            && hit.path.contains("/s3wrk/")
+            && mock
+                .put_ok
+                .as_ref()
+                .is_some_and(|ok| path_index(&hit.path).is_none_or(|index| !ok.contains(&index)))
+        {
+            return http_status(
+                503,
+                "Service Unavailable",
+                br#"<Error><Code>ServiceUnavailable</Code><Message>slow down</Message></Error>"#,
+            );
+        }
         empty_ok()
     }
 
+    fn path_index(path: &str) -> Option<u64> {
+        path.rsplit('/').next()?.parse().ok()
+    }
+
+    fn deleted_keys(hits: &[Hit]) -> Vec<String> {
+        let mut keys = Vec::new();
+        for hit in hits.iter().filter(|hit| hit.method == "POST") {
+            let body = String::from_utf8_lossy(&hit.body);
+            for part in body.split("<Key>").skip(1) {
+                if let Some(key) = part.split("</Key>").next() {
+                    keys.push(key.to_string());
+                }
+            }
+        }
+        keys.sort();
+        keys
+    }
+
     fn empty_ok() -> Vec<u8> {
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        http_status(200, "OK", b"")
+    }
+
+    fn http_status(status: u16, reason: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
     }
 
     fn bytes_ok(body: &[u8]) -> Vec<u8> {
