@@ -89,6 +89,8 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         Op::Put => Phase {
             name: "put",
             put: true,
+            // None unless --objects was passed. The prepare/get default of
+            // 3000 must not stop a timed put early.
             limit: invocation.objects,
             duration: invocation.duration,
             cycle: None,

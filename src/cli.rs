@@ -68,9 +68,11 @@ pub struct Invocation {
     pub object_size: u64,
     pub window: u64,
     pub concurrent: usize,
-    /// Wall-clock limit. Absent means stop after `objects` operations.
+    /// Wall-clock limit. Absent on get means stop after `objects` reads.
+    /// A put with neither this nor an explicit `--objects` is one minute.
     pub duration: Option<Duration>,
-    /// Working-set size. For a counted run it is also the operation limit.
+    /// Working-set size for prepare and get. For put, the operation cap
+    /// only when `--objects` was passed; absent means a timed put is not capped.
     pub objects: Option<u64>,
     pub region: String,
     pub insecure: bool,
@@ -130,11 +132,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// PUT objects over RDMA until --duration elapses or --objects is reached.
+    /// PUT objects over RDMA until --duration elapses. An explicit --objects caps the run.
     Put(Common),
-    /// GET a working set written by prepare (or by get --prepare).
+    /// GET a working set of --objects keys (default 3000), written by prepare or get --prepare.
     Get(GetArgs),
-    /// Write --objects keys over RDMA. Not timed. A later get reads them.
+    /// Write --objects keys over RDMA (default 3000). Not timed. A later get reads them.
     Prepare(Common),
 }
 
@@ -169,7 +171,9 @@ struct Common {
     /// Measured run length, for example 60s, 5m, or 1h.
     #[arg(long)]
     duration: Option<String>,
-    /// Working-set size. Without --duration, the exact number of operations.
+    /// Object count. For prepare and get, the working set (default 3000).
+    /// For put, an operation cap only when this flag is given. A timed put
+    /// is not limited to 3000.
     #[arg(long)]
     objects: Option<u64>,
     #[arg(long, default_value = "us-east-1")]
@@ -222,40 +226,22 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         Some(text) => Some(size::parse_duration(text)?),
         None => None,
     };
-    if let Some(objects) = common.objects {
-        if objects == 0 {
-            return Err("--objects must be at least 1".into());
-        }
+    if let Some(0) = common.objects {
+        return Err("--objects must be at least 1".into());
     }
-    match op {
-        Op::Prepare => {
-            if common.objects.is_none() {
-                return Err("prepare requires --objects, the number of keys to write".into());
-            }
-            if duration.is_some() {
-                return Err("prepare is not timed; omit --duration".into());
-            }
-        }
-        Op::Get => {
-            if common.objects.is_none() {
-                return Err(
-                    "get requires --objects, the prepared working set (or use get --prepare)"
-                        .into(),
-                );
-            }
-        }
-        Op::Put => {}
-    }
-    if prepare_first && common.objects.is_none() {
-        return Err("get --prepare requires --objects".into());
+    if op == Op::Prepare && duration.is_some() {
+        return Err("prepare is not timed; omit --duration".into());
     }
     // A put with neither bound would run until killed. Default to one minute,
     // matching a short warp invocation. An explicit --objects run stays counted.
+    // The 3000 default applies only to prepare and get, so it must not become
+    // a put cap here.
     let duration = if op == Op::Put && duration.is_none() && common.objects.is_none() {
         Some(Duration::from_secs(60))
     } else {
         duration
     };
+    let objects = objects_for(op, common.objects);
 
     Ok(Invocation {
         op,
@@ -267,7 +253,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         window: size::window_bytes(object_size),
         concurrent: common.concurrent,
         duration,
-        objects: common.objects,
+        objects,
         region: common.region,
         insecure: common.insecure,
         json: common.json,
@@ -387,6 +373,19 @@ fn required_secret(flag: Option<String>, env_vars: &[&str], name: &str) -> Resul
 /// Default bucket when `--bucket` and `S3WRK_BUCKET` are both absent.
 pub const DEFAULT_BUCKET: &str = "s3wrk-rustfs-bench";
 
+/// Working-set size for `prepare` and `get` when `--objects` is omitted.
+/// `put` does not use this unless the flag is passed.
+pub const DEFAULT_OBJECTS: u64 = 3000;
+
+/// `prepare` and `get` use [`DEFAULT_OBJECTS`] when the flag is omitted.
+/// `put` keeps `None`, so a timed put is not capped at that pool size.
+pub fn objects_for(op: Op, explicit: Option<u64>) -> Option<u64> {
+    match op {
+        Op::Put => explicit,
+        Op::Get | Op::Prepare => Some(explicit.unwrap_or(DEFAULT_OBJECTS)),
+    }
+}
+
 /// Directory of every key this run creates or reads.
 pub fn object_prefix(prefix: &str, size: u64) -> String {
     format!("{prefix}/{size}/")
@@ -458,6 +457,7 @@ mod tests {
         assert_eq!(inv.window, 4 * 1024 * 1024);
         assert_eq!(inv.concurrent, 64);
         assert_eq!(inv.duration, Some(Duration::from_secs(30)));
+        assert!(inv.objects.is_none());
         assert!(inv.json);
         assert!(!inv.prepare_first);
     }
@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_requires_objects_and_rejects_oversized_objects() {
+    fn prepare_rejects_duration_and_oversized_objects() {
         let err = from_args([
             "s3wrk",
             "prepare",
@@ -510,9 +510,11 @@ mod tests {
             "bench",
             "--obj.size",
             "1MiB",
+            "--duration",
+            "30s",
         ])
         .unwrap_err();
-        assert!(err.contains("--objects"), "{err}");
+        assert!(err.contains("--duration"), "{err}");
 
         let err = from_args([
             "s3wrk",
@@ -532,6 +534,25 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("64 MiB"), "{err}");
+
+        let err = from_args([
+            "s3wrk",
+            "get",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "0",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--objects"), "{err}");
     }
 
     #[test]
@@ -563,10 +584,125 @@ mod tests {
             "64MiB",
         ]);
         assert_eq!(inv.duration, Some(Duration::from_secs(60)));
+        assert!(inv.objects.is_none());
         assert_eq!(inv.window, 64 * 1024 * 1024);
         assert_eq!(inv.concurrent, 1);
         assert!(!inv.noclear);
         assert!(inv.clears_objects());
+    }
+
+    #[test]
+    fn objects_default_to_3000_for_prepare_and_get_only() {
+        assert_eq!(DEFAULT_OBJECTS, 3000);
+        assert_eq!(objects_for(Op::Prepare, None), Some(3000));
+        assert_eq!(objects_for(Op::Get, None), Some(3000));
+        assert_eq!(objects_for(Op::Get, Some(10)), Some(10));
+        assert_eq!(objects_for(Op::Put, None), None);
+        assert_eq!(objects_for(Op::Put, Some(10)), Some(10));
+
+        let prepare = parse(&[
+            "s3wrk",
+            "prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+        ]);
+        assert_eq!(prepare.op, Op::Prepare);
+        assert_eq!(prepare.objects, Some(3000));
+        assert!(prepare.duration.is_none());
+
+        let get = parse(&[
+            "s3wrk",
+            "get",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "4MiB",
+            "--duration",
+            "30s",
+        ]);
+        assert_eq!(get.objects, Some(3000));
+        assert_eq!(get.duration, Some(Duration::from_secs(30)));
+        assert!(!get.prepare_first);
+
+        let prepared_get = parse(&[
+            "s3wrk",
+            "get",
+            "--prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+        ]);
+        assert!(prepared_get.prepare_first);
+        assert_eq!(prepared_get.objects, Some(3000));
+        assert!(prepared_get.duration.is_none());
+
+        let timed_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--duration",
+            "5m",
+        ]);
+        assert!(timed_put.objects.is_none());
+        assert_eq!(timed_put.duration, Some(Duration::from_secs(300)));
+
+        let capped_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--duration",
+            "5m",
+            "--objects",
+            "10",
+        ]);
+        assert_eq!(capped_put.objects, Some(10));
+        assert_eq!(capped_put.duration, Some(Duration::from_secs(300)));
+
+        let counted_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "10",
+        ]);
+        assert_eq!(counted_put.objects, Some(10));
+        assert!(counted_put.duration.is_none());
     }
 
     #[test]
