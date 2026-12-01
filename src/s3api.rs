@@ -3,7 +3,7 @@
 //! These are ordinary signed HTTP calls. They do not carry NIXL headers, and
 //! they run outside the measured RDMA interval.
 
-use crate::cli::{object_key, object_prefix, Endpoint, Invocation, Op};
+use crate::cli::{object_key, object_prefix, Endpoint, Invocation};
 use crate::sigv4::{self, SignInput};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use md5::{Digest, Md5};
@@ -50,17 +50,27 @@ pub struct CleanupReport {
     pub errors: Vec<DeleteError>,
 }
 
-/// How many keys this run created or read. `put` uses the issued index range
-/// (capped when `--objects` was passed). `get` uses the working-set size.
-/// `prepare` does not delete.
-pub fn known_key_count(op: Op, objects: Option<u64>, issued: u64) -> u64 {
-    match op {
-        Op::Prepare => 0,
-        Op::Get => objects.unwrap_or(0),
-        Op::Put => match objects {
-            Some(limit) => issued.min(limit),
-            None => issued,
-        },
+/// Sort and drop duplicate indices. Cleanup and `get --prepare` both key off
+/// this list, and it must stay the size of the writes that landed.
+pub fn normalize_indices(indices: &[u64]) -> Vec<u64> {
+    let mut indices = indices.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// `Some(n)` when `indices` is exactly `0..n` (already sorted and unique).
+/// `Some(0)` is the empty list. Anything with a hole or a non-zero start is
+/// `None`: those gaps were not written and must not be turned into deletes.
+pub fn dense_prefix_len(indices: &[u64]) -> Option<u64> {
+    if indices
+        .iter()
+        .enumerate()
+        .all(|(offset, index)| *index == offset as u64)
+    {
+        Some(indices.len() as u64)
+    } else {
+        None
     }
 }
 
@@ -402,6 +412,16 @@ pub async fn ensure_bucket(
 
 const CLEANUP_ATTEMPTS: u32 = 5;
 
+/// Parallel ListObjects shards are one request per 1000 indices. Past this
+/// many shards the span is no longer a normal working set: sample the prefix
+/// before fanning out, so a handful of high indices cannot become 10^5 empty
+/// lists.
+const MAX_INDEX_SHARDS: u64 = 4096;
+
+/// Even a dense leftover prefix stops being sharded past this. The
+/// continuation chain then stays proportional to the objects that exist.
+const HARD_SHARD_CAP: u64 = 100_000;
+
 trait CleanupTransport: Send + Sync {
     fn list_page<'a>(
         &'a self,
@@ -419,12 +439,13 @@ trait CleanupTransport: Send + Sync {
     ) -> impl std::future::Future<Output = Result<QuietSplit, IoError>> + Send + 'a;
 }
 
-/// Delete the run's keys in parallel, and list any older keys under the same
-/// prefix in shards so pagination is not one long chain.
+/// Delete the keys this run actually wrote, and list any older keys under the
+/// same prefix. `created` is the succeeded indices only. Failed attempts are
+/// not keys and are not expanded into `DeleteObjects` batches.
 pub async fn clear_run(
     client: &reqwest::Client,
     invocation: &Invocation,
-    known_keys: u64,
+    created: &[u64],
 ) -> Result<CleanupReport, String> {
     if invocation.endpoints.is_empty() {
         return Err("no host for cleanup".into());
@@ -433,104 +454,321 @@ pub async fn clear_run(
         client: client.clone(),
         invocation: invocation.clone(),
     });
-    let base = object_prefix(&invocation.prefix, invocation.object_size);
-    // Delete the keys this run created while the listing probe looks for
-    // older objects under the same prefix. The probe is a short binary
-    // search; the deletes are the bulk of the work and should not wait for it.
-    let probe = {
-        let http = Arc::clone(&http);
-        let base = base.clone();
-        let prefix = invocation.prefix.clone();
-        let object_size = invocation.object_size;
-        async move { highest_index(http.as_ref(), &base, &prefix, object_size).await }
-    };
-    let (probed, mut report) = if known_keys == 0 {
-        (
-            probe.await,
-            CleanupReport {
-                deleted: 0,
-                failed: 0,
-                errors: Vec::new(),
-            },
-        )
-    } else {
-        let delete_known = run_pipeline(
-            Arc::clone(&http),
-            invocation.endpoints.len(),
-            invocation.cleanup_concurrency,
-            Vec::new(),
-            known_keys,
-            &invocation.prefix,
-            invocation.object_size,
-        );
-        tokio::join!(probe, delete_known)
-    };
-    let probed = match probed {
-        Ok(upper) => upper,
-        Err(err) => {
-            if known_keys == 0 {
-                return Err(format!("list {}: {err}", invocation.bucket));
-            }
-            push_error(
-                &mut report.errors,
-                DeleteError {
-                    key: base.clone(),
-                    code: "ListFailed".into(),
-                    message: err.to_string(),
+    CleanupJob {
+        http,
+        endpoints: invocation.endpoints.len(),
+        concurrency: invocation.cleanup_concurrency,
+        bucket: invocation.bucket.clone(),
+        prefix: invocation.prefix.clone(),
+        object_size: invocation.object_size,
+        base: object_prefix(&invocation.prefix, invocation.object_size),
+    }
+    .run(created)
+    .await
+}
+
+/// Indices to delete directly, plus any already-rendered leftover keys.
+struct DirectKeys {
+    indices: Vec<u64>,
+    extra: Vec<String>,
+}
+
+fn no_direct() -> DirectKeys {
+    DirectKeys {
+        indices: Vec::new(),
+        extra: Vec::new(),
+    }
+}
+
+struct CleanupJob<T> {
+    http: Arc<T>,
+    endpoints: usize,
+    concurrency: usize,
+    bucket: String,
+    prefix: String,
+    object_size: u64,
+    base: String,
+}
+
+impl<T> CleanupJob<T>
+where
+    T: CleanupTransport + 'static,
+{
+    async fn run(self, created: &[u64]) -> Result<CleanupReport, String> {
+        let indices = normalize_indices(created);
+        let dense = dense_prefix_len(&indices);
+        let created_any = !indices.is_empty();
+        // The direct deletes name only indices that were written. The probe
+        // is a short binary search for anything else under the prefix, and
+        // it runs beside those deletes.
+        let probe = {
+            let http = Arc::clone(&self.http);
+            let base = self.base.clone();
+            let prefix = self.prefix.clone();
+            let object_size = self.object_size;
+            async move { highest_index(http.as_ref(), &base, &prefix, object_size).await }
+        };
+        let (probed, mut report) = if created_any {
+            let delete_known = self.pipeline(
+                Vec::new(),
+                DirectKeys {
+                    indices,
+                    extra: Vec::new(),
                 },
             );
-            report.failed += 1;
+            tokio::join!(probe, delete_known)
+        } else {
+            (
+                probe.await,
+                CleanupReport {
+                    deleted: 0,
+                    failed: 0,
+                    errors: Vec::new(),
+                },
+            )
+        };
+        let probed = match probed {
+            Ok(upper) => upper,
+            Err(err) => {
+                if !created_any {
+                    return Err(format!("list {}: {err}", self.bucket));
+                }
+                note_list_failure(&mut report, &self.base, err);
+                return Ok(report);
+            }
+        };
+
+        // `0..covered` was deleted by index. A sparse write does not cover
+        // that range: the holes were failed attempts, and walking them is
+        // what turns a fast 503 storm into hours of empty deletes.
+        let covered = dense.unwrap_or(0);
+        let upper = probed.max(covered);
+        if upper <= covered {
+            return self.finish_stray(upper, report).await;
+        }
+        if dense.is_some() {
+            self.sweep_above(covered, upper, report).await
+        } else {
+            self.sweep_sparse(upper, report).await
+        }
+    }
+
+    fn pipeline(
+        &self,
+        list_prefixes: Vec<String>,
+        direct: DirectKeys,
+    ) -> impl std::future::Future<Output = CleanupReport> + Send {
+        let http = Arc::clone(&self.http);
+        let endpoints = self.endpoints;
+        let concurrency = self.concurrency;
+        let prefix = self.prefix.clone();
+        let object_size = self.object_size;
+        async move {
+            run_pipeline(
+                http,
+                endpoints,
+                concurrency,
+                list_prefixes,
+                direct,
+                &prefix,
+                object_size,
+            )
+            .await
+        }
+    }
+
+    async fn sweep_above(
+        &self,
+        covered: u64,
+        upper: u64,
+        report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        let span = shard_count(covered, upper);
+        if span <= MAX_INDEX_SHARDS {
+            return self.shard_and_stray(covered, upper, report).await;
+        }
+        // The probe's high watermark is far above the keys this run wrote.
+        // One page tells us whether any of that span is real.
+        self.sweep_sampled(covered, upper, report).await
+    }
+
+    async fn sweep_sparse(
+        &self,
+        upper: u64,
+        report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        // Succeeded indices are not a prefix. List the objects that remain
+        // instead of emitting a delete for every index up to `upper`.
+        self.sweep_sampled(0, upper, report).await
+    }
+
+    async fn sweep_sampled(
+        &self,
+        covered: u64,
+        upper: u64,
+        mut report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        let page = match list_retry(
+            self.http.as_ref(),
+            0,
+            &self.base,
+            None,
+            None,
+            DELETE_BATCH_MAX as u32,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                note_list_failure(&mut report, &self.base, err);
+                return Ok(report);
+            }
+        };
+        if page.keys.is_empty() {
             return Ok(report);
         }
+        if !page.truncated {
+            return self.delete_extra(page.keys, report).await;
+        }
+        let upper = match highest_index(
+            self.http.as_ref(),
+            &self.base,
+            &self.prefix,
+            self.object_size,
+        )
+        .await
+        {
+            Ok(found) => found.max(upper),
+            Err(err) => {
+                note_list_failure(&mut report, &self.base, err);
+                upper
+            }
+        };
+        let span = shard_count(covered, upper);
+        if span <= MAX_INDEX_SHARDS || (page_is_dense(&self.base, &page) && span <= HARD_SHARD_CAP)
+        {
+            return self.shard_and_stray(covered, upper, report).await;
+        }
+        let listed = self.pipeline(vec![self.base.clone()], no_direct()).await;
+        merge_report(&mut report, listed);
+        Ok(report)
+    }
+
+    async fn shard_and_stray(
+        &self,
+        start: u64,
+        end: u64,
+        mut report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        let shards = list_shard_prefixes(&self.base, start, end);
+        if !shards.is_empty() {
+            let extra = self.pipeline(shards, no_direct()).await;
+            merge_report(&mut report, extra);
+        }
+        self.finish_stray(end, report).await
+    }
+
+    async fn delete_extra(
+        &self,
+        keys: Vec<String>,
+        mut report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        if keys.is_empty() {
+            return Ok(report);
+        }
+        let extra = self
+            .pipeline(
+                Vec::new(),
+                DirectKeys {
+                    indices: Vec::new(),
+                    extra: keys,
+                },
+            )
+            .await;
+        merge_report(&mut report, extra);
+        Ok(report)
+    }
+
+    /// A non-index key, or a key past the numeric range, is paged from the
+    /// whole prefix. An empty probe result still checks once.
+    async fn finish_stray(
+        &self,
+        upper: u64,
+        mut report: CleanupReport,
+    ) -> Result<CleanupReport, String> {
+        let Some(extra) = stray_prefix(
+            self.http.as_ref(),
+            &self.base,
+            &self.prefix,
+            self.object_size,
+            upper,
+        )
+        .await
+        .map_err(|err| err.to_string())?
+        else {
+            return Ok(report);
+        };
+        let extra_report = self.pipeline(vec![extra], no_direct()).await;
+        merge_report(&mut report, extra_report);
+        Ok(report)
+    }
+}
+
+fn note_list_failure(report: &mut CleanupReport, key: &str, err: impl std::fmt::Display) {
+    push_error(
+        &mut report.errors,
+        DeleteError {
+            key: key.to_string(),
+            code: "ListFailed".into(),
+            message: err.to_string(),
+        },
+    );
+    report.failed += 1;
+}
+
+fn merge_report(report: &mut CleanupReport, extra: CleanupReport) {
+    report.deleted += extra.deleted;
+    report.failed += extra.failed;
+    for err in extra.errors {
+        push_error(&mut report.errors, err);
+    }
+}
+
+/// How many 1000-index blocks `[start, end)` covers, matching
+/// [`list_shard_prefixes`].
+fn shard_count(start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let width = DELETE_BATCH_MAX as u64;
+    let first = start / width;
+    let last = (end - 1) / width;
+    last - first + 1
+}
+
+/// The first list page is packed with consecutive indices, so sharding that
+/// span lists real objects instead of empty blocks.
+fn page_is_dense(base: &str, page: &ListPage) -> bool {
+    if page.keys.len() < DELETE_BATCH_MAX {
+        return false;
+    }
+    let mut first = None;
+    let mut last = 0u64;
+    let mut count = 0u64;
+    for key in &page.keys {
+        let Some(index) = parse_index(base, key) else {
+            return false;
+        };
+        if first.is_none() {
+            first = Some(index);
+        }
+        last = index;
+        count += 1;
+    }
+    let Some(first) = first else {
+        return false;
     };
-    let upper = probed.max(known_keys);
-    let shards = list_shard_prefixes(&base, known_keys, upper);
-    if !shards.is_empty() {
-        let extra = run_pipeline(
-            Arc::clone(&http),
-            invocation.endpoints.len(),
-            invocation.cleanup_concurrency,
-            shards,
-            0,
-            &invocation.prefix,
-            invocation.object_size,
-        )
-        .await;
-        report.deleted += extra.deleted;
-        report.failed += extra.failed;
-        for err in extra.errors {
-            push_error(&mut report.errors, err);
-        }
-    }
-    // Anything past the numeric range (or a non-index key sorted first) is
-    // paged with the delete workers still in parallel.
-    if let Some(extra) = stray_prefix(
-        http.as_ref(),
-        &base,
-        &invocation.prefix,
-        invocation.object_size,
-        upper,
-    )
-    .await
-    .map_err(|err| err.to_string())?
-    {
-        let extra_report = run_pipeline(
-            http,
-            invocation.endpoints.len(),
-            invocation.cleanup_concurrency,
-            vec![extra],
-            0,
-            &invocation.prefix,
-            invocation.object_size,
-        )
-        .await;
-        report.deleted += extra_report.deleted;
-        report.failed += extra_report.failed;
-        for err in extra_report.errors {
-            push_error(&mut report.errors, err);
-        }
-    }
-    Ok(report)
+    last - first < count * 2
 }
 
 struct HttpCleanup {
@@ -713,7 +951,7 @@ async fn run_pipeline<T>(
     endpoints: usize,
     concurrency: usize,
     list_prefixes: Vec<String>,
-    direct_count: u64,
+    direct: DirectKeys,
     prefix: &str,
     object_size: u64,
 ) -> CleanupReport
@@ -765,17 +1003,22 @@ where
     {
         let tx = tx.clone();
         let prefix = prefix.to_string();
+        let DirectKeys { indices, extra } = direct;
         producers.push(tokio::spawn(async move {
-            let mut start = 0u64;
-            while start < direct_count {
-                let end = (start + DELETE_BATCH_MAX as u64).min(direct_count);
-                let batch: Vec<String> = (start..end)
+            for chunk in indices.chunks(DELETE_BATCH_MAX) {
+                let batch: Vec<String> = chunk
+                    .iter()
+                    .copied()
                     .map(|index| object_key(&prefix, object_size, index))
                     .collect();
                 if tx.send(batch).await.is_err() {
-                    break;
+                    return;
                 }
-                start = end;
+            }
+            for chunk in extra.chunks(DELETE_BATCH_MAX) {
+                if tx.send(chunk.to_vec()).await.is_err() {
+                    return;
+                }
             }
         }));
     }
@@ -1411,15 +1654,21 @@ mod tests {
     }
 
     #[test]
-    fn known_key_count_and_shards_follow_the_index_layout() {
-        assert_eq!(known_key_count(Op::Prepare, Some(3000), 10), 0);
-        assert_eq!(known_key_count(Op::Get, Some(3000), 50_000), 3000);
-        assert_eq!(known_key_count(Op::Put, None, 214_550), 214_550);
-        assert_eq!(known_key_count(Op::Put, Some(100), 214_550), 100);
+    fn written_indices_and_shards_follow_the_index_layout() {
+        assert_eq!(dense_prefix_len(&normalize_indices(&[])), Some(0));
+        assert_eq!(dense_prefix_len(&normalize_indices(&[0, 1, 2])), Some(3));
+        assert_eq!(dense_prefix_len(&normalize_indices(&[2, 0, 1, 1])), Some(3));
+        // Holes and a non-zero start are failed attempts, not a delete range.
+        assert_eq!(dense_prefix_len(&normalize_indices(&[0, 1, 3])), None);
+        assert_eq!(dense_prefix_len(&normalize_indices(&[1, 2, 3])), None);
+        assert_eq!(shard_count(0, 2500), 3);
+        assert_eq!(shard_count(100, 150), 1);
+        assert_eq!(shard_count(1000, 1000), 0);
+        assert_eq!(shard_count(0, 130_653_000), 130_653);
 
         let base = object_prefix("s3wrk", 4096);
         let shards = list_shard_prefixes(&base, 0, 2500);
-        assert_eq!(shards.len(), 3);
+        assert_eq!(shards.len(), shard_count(0, 2500) as usize);
         for index in 0..2500 {
             let key = object_key("s3wrk", 4096, index);
             let hits = shards
@@ -1671,7 +1920,7 @@ mod tests {
             3,
             4,
             vec!["s3wrk/4096/".into()],
-            0,
+            no_direct(),
             "s3wrk",
             4096,
         )
@@ -1708,7 +1957,7 @@ mod tests {
             2,
             2,
             vec!["s3wrk/4096/".into()],
-            0,
+            no_direct(),
             "s3wrk",
             4096,
         )
@@ -1722,5 +1971,168 @@ mod tests {
         assert!(deleted.iter().any(|key| key == "ok"));
         assert!(deleted.iter().any(|key| key == "flaky"));
         assert!(!deleted.iter().any(|key| key == "denied"));
+    }
+
+    /// In-memory bucket. Panics if cleanup tries to delete more keys than the
+    /// objects that were actually stored — that is the multi-hour 503 failure.
+    struct Store {
+        prefix: String,
+        size: u64,
+        base: String,
+        present: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+        requested: std::sync::Mutex<Vec<u64>>,
+        lists: AtomicUsize,
+        requested_count: AtomicU64,
+        max_deletes: u64,
+    }
+
+    impl CleanupTransport for Store {
+        async fn list_page(
+            &self,
+            _endpoint: usize,
+            prefix: &str,
+            token: Option<String>,
+            start_after: Option<String>,
+            max_keys: u32,
+        ) -> Result<ListPage, IoError> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            let after = token.as_deref().or(start_after.as_deref());
+            let after_index = after.and_then(|key| parse_index(&self.base, key));
+            let present = self.present.lock().unwrap();
+            let mut keys = Vec::new();
+            let mut more = false;
+            for index in present.iter().copied() {
+                if after_index.is_some_and(|after| index <= after) {
+                    continue;
+                }
+                let key = object_key(&self.prefix, self.size, index);
+                if !key.starts_with(prefix) {
+                    continue;
+                }
+                if keys.len() == max_keys as usize {
+                    more = true;
+                    break;
+                }
+                keys.push(key);
+            }
+            let continuation = if more { keys.last().cloned() } else { None };
+            Ok(ListPage {
+                keys,
+                truncated: more,
+                continuation_token: continuation,
+            })
+        }
+
+        async fn delete_batch(
+            &self,
+            _endpoint: usize,
+            keys: Vec<String>,
+        ) -> Result<QuietSplit, IoError> {
+            let added = keys.len() as u64;
+            let total = self.requested_count.fetch_add(added, Ordering::Relaxed) + added;
+            if total > self.max_deletes {
+                panic!(
+                    "cleanup requested {total} deletes (max {}); first key {}",
+                    self.max_deletes,
+                    keys.first().map(String::as_str).unwrap_or("")
+                );
+            }
+            let mut present = self.present.lock().unwrap();
+            let mut requested = self.requested.lock().unwrap();
+            for key in &keys {
+                let Some(index) = parse_index(&self.base, key) else {
+                    panic!("cleanup deleted a non-index key {key}");
+                };
+                present.remove(&index);
+                requested.push(index);
+            }
+            Ok(QuietSplit {
+                deleted: keys.len() as u64,
+                retry: Vec::new(),
+                permanent: Vec::new(),
+            })
+        }
+    }
+
+    fn store_of(indices: impl IntoIterator<Item = u64>, max_deletes: u64) -> Arc<Store> {
+        let prefix = "s3wrk".to_string();
+        let size = 4096u64;
+        Arc::new(Store {
+            base: object_prefix(&prefix, size),
+            prefix,
+            size,
+            present: std::sync::Mutex::new(indices.into_iter().collect()),
+            requested: std::sync::Mutex::new(Vec::new()),
+            lists: AtomicUsize::new(0),
+            requested_count: AtomicU64::new(0),
+            max_deletes,
+        })
+    }
+
+    fn cleanup_job(store: Arc<Store>) -> CleanupJob<Store> {
+        CleanupJob {
+            http: store,
+            endpoints: 2,
+            concurrency: 4,
+            bucket: "bench".into(),
+            prefix: "s3wrk".into(),
+            object_size: 4096,
+            base: object_prefix("s3wrk", 4096),
+        }
+    }
+
+    async fn assert_cleaned(present: Vec<u64>, created: &[u64], max_deletes: u64) {
+        let store = store_of(present.iter().copied(), max_deletes);
+        let report = cleanup_job(Arc::clone(&store))
+            .run(created)
+            .await
+            .unwrap_or_else(|err| panic!("cleanup failed: {err}"));
+        assert_eq!(report.failed, 0, "errors={:?}", report.errors);
+        let mut requested = store.requested.lock().unwrap().clone();
+        requested.sort_unstable();
+        let mut expect = present;
+        expect.sort_unstable();
+        assert_eq!(
+            requested, expect,
+            "cleanup deleted a different set than the objects that existed"
+        );
+        assert!(
+            store.present.lock().unwrap().is_empty(),
+            "objects left behind"
+        );
+        let lists = store.lists.load(Ordering::Relaxed);
+        assert!(
+            lists < 80,
+            "listing fanned out across the index span ({lists} ListObjects calls)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_only_written_keys_when_most_indices_were_never_created() {
+        // Same shape as a put that survives a 503 storm: five objects, one of
+        // them at a huge index. Walking `0..attempted` would be ~130k batches.
+        let written = [7u64, 100, 2_500, 8_000, 130_652_900];
+        assert_cleaned(written.to_vec(), &written, 16).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_still_removes_leftovers_in_the_holes_between_writes() {
+        let written = [0u64, 2, 4];
+        let present = vec![0, 1, 2, 3, 4];
+        assert_cleaned(present, &written, 16).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_lists_a_preexisting_high_index_without_inventing_keys() {
+        // Nothing was written this run. One older object sits at a high index.
+        let present = vec![5u64, 130_652_900];
+        assert_cleaned(present, &[], 8).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_shards_a_dense_prefix_above_the_keys_just_written() {
+        let written: Vec<u64> = (0..100).collect();
+        let present: Vec<u64> = (0..2500).collect();
+        assert_cleaned(present, &written, 2600).await;
     }
 }
