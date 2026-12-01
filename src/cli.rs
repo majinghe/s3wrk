@@ -68,9 +68,11 @@ pub struct Invocation {
     pub object_size: u64,
     pub window: u64,
     pub concurrent: usize,
-    /// Wall-clock limit. Absent means stop after `objects` operations.
+    /// Wall-clock limit. Absent on get means stop after `objects` reads.
+    /// A put with neither this nor an explicit `--objects` is one minute.
     pub duration: Option<Duration>,
-    /// Working-set size. For a counted run it is also the operation limit.
+    /// Working-set size for prepare and get. For put, the operation cap
+    /// only when `--objects` was passed; absent means a timed put is not capped.
     pub objects: Option<u64>,
     pub region: String,
     pub insecure: bool,
@@ -78,6 +80,18 @@ pub struct Invocation {
     pub prefix: String,
     /// `get --prepare`: write the working set over RDMA, then time the reads.
     pub prepare_first: bool,
+    /// Skip post-run deletion. `prepare` never deletes, even when this is false.
+    pub noclear: bool,
+    /// Parallel cleanup requests. Ignored when this run does not delete.
+    pub cleanup_concurrency: usize,
+}
+
+impl Invocation {
+    /// `put` and `get` delete `{prefix}/{size}/` after the measured run.
+    /// Standalone `prepare` leaves that set for a later `get`.
+    pub fn clears_objects(&self) -> bool {
+        !self.noclear && self.op != Op::Prepare
+    }
 }
 
 pub fn from_env() -> Result<Invocation, String> {
@@ -120,11 +134,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// PUT objects over RDMA until --duration elapses or --objects is reached.
+    /// PUT objects over RDMA until --duration elapses. An explicit --objects caps the run.
     Put(Common),
-    /// GET a working set written by prepare (or by get --prepare).
+    /// GET a working set of --objects keys (default 3000), written by prepare or get --prepare.
     Get(GetArgs),
-    /// Write --objects keys over RDMA. Not timed. A later get reads them.
+    /// Write --objects keys over RDMA (default 3000). Not timed. A later get reads them.
     Prepare(Common),
 }
 
@@ -147,8 +161,9 @@ struct Common {
     access_key: Option<String>,
     #[arg(long = "secret-key")]
     secret_key: Option<String>,
+    /// Bucket name. Defaults to `s3wrk-rustfs-bench`, or `S3WRK_BUCKET` when set.
     #[arg(long)]
-    bucket: String,
+    bucket: Option<String>,
     /// Object size: 1MiB, 4MiB, 64MiB, or a byte count. Maximum 64 MiB.
     #[arg(long = "obj.size", value_name = "SIZE")]
     obj_size: String,
@@ -158,7 +173,9 @@ struct Common {
     /// Measured run length, for example 60s, 5m, or 1h.
     #[arg(long)]
     duration: Option<String>,
-    /// Working-set size. Without --duration, the exact number of operations.
+    /// Object count. For prepare and get, the working set (default 3000).
+    /// For put, an operation cap only when this flag is given. A timed put
+    /// is not limited to 3000.
     #[arg(long)]
     objects: Option<u64>,
     #[arg(long, default_value = "us-east-1")]
@@ -175,6 +192,13 @@ struct Common {
     /// Key prefix shared by prepare and get.
     #[arg(long, default_value = "s3wrk")]
     prefix: String,
+    /// Leave objects in place after put or get. prepare never deletes its set.
+    #[arg(long)]
+    noclear: bool,
+    /// Parallel ListObjects and DeleteObjects calls after put or get.
+    /// The benchmark summary is printed before this work starts.
+    #[arg(long, default_value_t = DEFAULT_CLEANUP_CONCURRENCY)]
+    cleanup_concurrency: usize,
 }
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
@@ -199,9 +223,8 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
     if common.concurrent == 0 {
         return Err("--concurrent must be at least 1".into());
     }
-    if common.bucket.is_empty() || common.bucket.contains('/') {
-        return Err("--bucket must be a single path segment".into());
-    }
+    let env_bucket = std::env::var("S3WRK_BUCKET").ok();
+    let bucket = bucket_from(common.bucket.as_deref(), env_bucket.as_deref())?;
     if common.prefix.is_empty() {
         return Err("--prefix must not be empty".into());
     }
@@ -209,57 +232,44 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         Some(text) => Some(size::parse_duration(text)?),
         None => None,
     };
-    if let Some(objects) = common.objects {
-        if objects == 0 {
-            return Err("--objects must be at least 1".into());
-        }
+    if let Some(0) = common.objects {
+        return Err("--objects must be at least 1".into());
     }
-    match op {
-        Op::Prepare => {
-            if common.objects.is_none() {
-                return Err("prepare requires --objects, the number of keys to write".into());
-            }
-            if duration.is_some() {
-                return Err("prepare is not timed; omit --duration".into());
-            }
-        }
-        Op::Get => {
-            if common.objects.is_none() {
-                return Err(
-                    "get requires --objects, the prepared working set (or use get --prepare)"
-                        .into(),
-                );
-            }
-        }
-        Op::Put => {}
+    if common.cleanup_concurrency == 0 || common.cleanup_concurrency > 512 {
+        return Err("--cleanup-concurrency must be from 1 to 512".into());
     }
-    if prepare_first && common.objects.is_none() {
-        return Err("get --prepare requires --objects".into());
+    if op == Op::Prepare && duration.is_some() {
+        return Err("prepare is not timed; omit --duration".into());
     }
     // A put with neither bound would run until killed. Default to one minute,
     // matching a short warp invocation. An explicit --objects run stays counted.
+    // The 3000 default applies only to prepare and get, so it must not become
+    // a put cap here.
     let duration = if op == Op::Put && duration.is_none() && common.objects.is_none() {
         Some(Duration::from_secs(60))
     } else {
         duration
     };
+    let objects = objects_for(op, common.objects);
 
     Ok(Invocation {
         op,
         endpoints,
         access_key,
         secret_key,
-        bucket: common.bucket,
+        bucket,
         object_size,
         window: size::window_bytes(object_size),
         concurrent: common.concurrent,
         duration,
-        objects: common.objects,
+        objects,
         region: common.region,
         insecure: common.insecure,
         json: common.json,
         prefix: common.prefix,
         prepare_first,
+        noclear: common.noclear,
+        cleanup_concurrency: common.cleanup_concurrency,
     })
 }
 
@@ -370,9 +380,48 @@ fn required_secret(flag: Option<String>, env_vars: &[&str], name: &str) -> Resul
     Err(format!("{name} is required"))
 }
 
+/// Default bucket when `--bucket` and `S3WRK_BUCKET` are both absent.
+pub const DEFAULT_BUCKET: &str = "s3wrk-rustfs-bench";
+
+/// In-flight ListObjects and DeleteObjects requests after a measured run.
+pub const DEFAULT_CLEANUP_CONCURRENCY: usize = 32;
+
+/// Working-set size for `prepare` and `get` when `--objects` is omitted.
+/// `put` does not use this unless the flag is passed.
+pub const DEFAULT_OBJECTS: u64 = 3000;
+
+/// `prepare` and `get` use [`DEFAULT_OBJECTS`] when the flag is omitted.
+/// `put` keeps `None`, so a timed put is not capped at that pool size.
+pub fn objects_for(op: Op, explicit: Option<u64>) -> Option<u64> {
+    match op {
+        Op::Put => explicit,
+        Op::Get | Op::Prepare => Some(explicit.unwrap_or(DEFAULT_OBJECTS)),
+    }
+}
+
+/// Directory of every key this run creates or reads.
+pub fn object_prefix(prefix: &str, size: u64) -> String {
+    format!("{prefix}/{size}/")
+}
+
 /// Object key shared by prepare, put, and get.
 pub fn object_key(prefix: &str, size: u64, index: u64) -> String {
-    format!("{prefix}/{size}/{index:016}")
+    format!("{}{index:016}", object_prefix(prefix, size))
+}
+
+/// `--bucket` wins, then `S3WRK_BUCKET`, then [`DEFAULT_BUCKET`].
+pub fn bucket_from(flag: Option<&str>, env: Option<&str>) -> Result<String, String> {
+    let raw = if let Some(flag) = flag {
+        flag.to_string()
+    } else if let Some(env) = env.filter(|value| !value.is_empty()) {
+        env.to_string()
+    } else {
+        DEFAULT_BUCKET.to_string()
+    };
+    if raw.is_empty() || raw.contains('/') {
+        return Err("--bucket must be a single path segment".into());
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]
@@ -421,6 +470,7 @@ mod tests {
         assert_eq!(inv.window, 4 * 1024 * 1024);
         assert_eq!(inv.concurrent, 64);
         assert_eq!(inv.duration, Some(Duration::from_secs(30)));
+        assert!(inv.objects.is_none());
         assert!(inv.json);
         assert!(!inv.prepare_first);
     }
@@ -459,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_requires_objects_and_rejects_oversized_objects() {
+    fn prepare_rejects_duration_and_oversized_objects() {
         let err = from_args([
             "s3wrk",
             "prepare",
@@ -473,9 +523,11 @@ mod tests {
             "bench",
             "--obj.size",
             "1MiB",
+            "--duration",
+            "30s",
         ])
         .unwrap_err();
-        assert!(err.contains("--objects"), "{err}");
+        assert!(err.contains("--duration"), "{err}");
 
         let err = from_args([
             "s3wrk",
@@ -495,6 +547,25 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("64 MiB"), "{err}");
+
+        let err = from_args([
+            "s3wrk",
+            "get",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "0",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--objects"), "{err}");
     }
 
     #[test]
@@ -526,7 +597,269 @@ mod tests {
             "64MiB",
         ]);
         assert_eq!(inv.duration, Some(Duration::from_secs(60)));
+        assert!(inv.objects.is_none());
         assert_eq!(inv.window, 64 * 1024 * 1024);
         assert_eq!(inv.concurrent, 1);
+        assert!(!inv.noclear);
+        assert!(inv.clears_objects());
+        assert_eq!(inv.cleanup_concurrency, DEFAULT_CLEANUP_CONCURRENCY);
+        assert_eq!(DEFAULT_CLEANUP_CONCURRENCY, 32);
+    }
+
+    #[test]
+    fn objects_default_to_3000_for_prepare_and_get_only() {
+        assert_eq!(DEFAULT_OBJECTS, 3000);
+        assert_eq!(objects_for(Op::Prepare, None), Some(3000));
+        assert_eq!(objects_for(Op::Get, None), Some(3000));
+        assert_eq!(objects_for(Op::Get, Some(10)), Some(10));
+        assert_eq!(objects_for(Op::Put, None), None);
+        assert_eq!(objects_for(Op::Put, Some(10)), Some(10));
+
+        let prepare = parse(&[
+            "s3wrk",
+            "prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+        ]);
+        assert_eq!(prepare.op, Op::Prepare);
+        assert_eq!(prepare.objects, Some(3000));
+        assert!(prepare.duration.is_none());
+
+        let get = parse(&[
+            "s3wrk",
+            "get",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "4MiB",
+            "--duration",
+            "30s",
+        ]);
+        assert_eq!(get.objects, Some(3000));
+        assert_eq!(get.duration, Some(Duration::from_secs(30)));
+        assert!(!get.prepare_first);
+
+        let prepared_get = parse(&[
+            "s3wrk",
+            "get",
+            "--prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+        ]);
+        assert!(prepared_get.prepare_first);
+        assert_eq!(prepared_get.objects, Some(3000));
+        assert!(prepared_get.duration.is_none());
+
+        let timed_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--duration",
+            "5m",
+        ]);
+        assert!(timed_put.objects.is_none());
+        assert_eq!(timed_put.duration, Some(Duration::from_secs(300)));
+
+        let capped_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--duration",
+            "5m",
+            "--objects",
+            "10",
+        ]);
+        assert_eq!(capped_put.objects, Some(10));
+        assert_eq!(capped_put.duration, Some(Duration::from_secs(300)));
+
+        let counted_put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "10",
+        ]);
+        assert_eq!(counted_put.objects, Some(10));
+        assert!(counted_put.duration.is_none());
+    }
+
+    #[test]
+    fn bucket_defaults_to_s3wrk_rustfs_bench() {
+        assert_eq!(bucket_from(None, None).unwrap(), "s3wrk-rustfs-bench");
+        assert_eq!(DEFAULT_BUCKET, "s3wrk-rustfs-bench");
+        assert_eq!(bucket_from(None, Some("from-env")).unwrap(), "from-env");
+        assert_eq!(
+            bucket_from(Some("from-flag"), Some("from-env")).unwrap(),
+            "from-flag"
+        );
+        // An empty env value is unset, not a bucket name.
+        assert_eq!(bucket_from(None, Some("")).unwrap(), DEFAULT_BUCKET);
+        assert!(bucket_from(Some(""), None).is_err());
+        assert!(bucket_from(Some("a/b"), None).is_err());
+
+        let inv = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+        ]);
+        let expected = std::env::var("S3WRK_BUCKET")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_BUCKET.to_string());
+        assert_eq!(inv.bucket, expected);
+        assert_eq!(object_prefix("s3wrk", 1_048_576), "s3wrk/1048576/");
+        assert!(object_key("s3wrk", 1_048_576, 2).starts_with("s3wrk/1048576/"));
+    }
+
+    #[test]
+    fn noclear_parsing_and_who_deletes() {
+        let put = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+            "--noclear",
+        ]);
+        assert!(put.noclear);
+        assert!(!put.clears_objects());
+        assert_eq!(put.cleanup_concurrency, 32);
+
+        let get = parse(&[
+            "s3wrk",
+            "get",
+            "--prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "4",
+        ]);
+        assert!(!get.noclear);
+        assert!(get.prepare_first);
+        assert!(get.clears_objects());
+
+        let prepare = parse(&[
+            "s3wrk",
+            "prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "4",
+        ]);
+        assert_eq!(prepare.op, Op::Prepare);
+        assert!(!prepare.noclear);
+        assert!(!prepare.clears_objects());
+
+        let tuned = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "1",
+            "--cleanup-concurrency",
+            "8",
+            "--noclear",
+        ]);
+        assert_eq!(tuned.cleanup_concurrency, 8);
+        assert!(!tuned.clears_objects());
+
+        let err = from_args([
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--cleanup-concurrency",
+            "0",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--cleanup-concurrency"), "{err}");
     }
 }

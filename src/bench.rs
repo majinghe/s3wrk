@@ -42,9 +42,16 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         crate::size::format_bytes(invocation.window)
     );
 
+    // Control-plane calls carry no NIXL headers. The bucket has to exist
+    // before prepare, put, or get sends a data request.
+    if let Err(err) = crate::s3api::ensure_bucket(&client, &invocation).await {
+        eprintln!("s3wrk: {err}");
+        return 1;
+    }
+
     let mut windows = parts.windows;
     if invocation.prepare_first {
-        let (code, returned, report) = phase(
+        let (code, returned, report, issued) = phase(
             &invocation,
             &parts.agent_name,
             &parts.metadata_b64,
@@ -61,8 +68,10 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         .await;
         windows = returned;
         if invocation.op == Op::Prepare || code != 0 {
-            emit(&invocation, &report);
-            return code;
+            // get --prepare still removes what it wrote when the timed read
+            // never starts. Standalone prepare does not reach this branch.
+            let known = issued.min(invocation.objects.unwrap_or(issued));
+            return finish(&invocation, &client, &report, known).await;
         }
         eprintln!(
             "s3wrk: prepared {} objects over RDMA",
@@ -81,6 +90,8 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         Op::Put => Phase {
             name: "put",
             put: true,
+            // None unless --objects was passed. The prepare/get default of
+            // 3000 must not stop a timed put early.
             limit: invocation.objects,
             duration: invocation.duration,
             cycle: None,
@@ -99,7 +110,7 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
             cycle: invocation.objects,
         },
     };
-    let (code, _windows, report) = phase(
+    let (_code, _windows, report, issued) = phase(
         &invocation,
         &parts.agent_name,
         &parts.metadata_b64,
@@ -108,8 +119,48 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         phase_spec,
     )
     .await;
-    emit(&invocation, &report);
-    code
+    let known = crate::s3api::known_key_count(invocation.op, invocation.objects, issued);
+    finish(&invocation, &client, &report, known).await
+}
+
+/// The measured interval is already frozen inside `phase`. The summary is
+/// printed and flushed first, so a long cleanup cannot hide it. Cleanup
+/// logs stay on stderr and are not part of `--json`.
+async fn finish(
+    invocation: &Invocation,
+    client: &reqwest::Client,
+    report: &stats::Report,
+    known_keys: u64,
+) -> i32 {
+    emit(invocation, report);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if invocation.clears_objects() {
+        let prefix = crate::cli::object_prefix(&invocation.prefix, invocation.object_size);
+        let hosts = invocation.endpoints.len();
+        eprintln!(
+            "s3wrk: cleaning {bucket}/{prefix} across {hosts} host(s), concurrency {conc}",
+            bucket = invocation.bucket,
+            conc = invocation.cleanup_concurrency,
+        );
+        let started = Instant::now();
+        match crate::s3api::clear_run(client, invocation, known_keys).await {
+            Ok(cleanup) => {
+                let secs = started.elapsed().as_secs_f64();
+                eprintln!(
+                    "s3wrk: cleaned {} objects from {}/{} in {secs:.1}s ({} failed)",
+                    cleanup.deleted, invocation.bucket, prefix, cleanup.failed
+                );
+                for err in cleanup.errors.iter().take(8) {
+                    eprintln!(
+                        "s3wrk: cleanup error {}: {} {}",
+                        err.key, err.code, err.message
+                    );
+                }
+            }
+            Err(err) => eprintln!("s3wrk: cleanup failed: {err}"),
+        }
+    }
+    report.exit_code
 }
 
 struct Phase {
@@ -141,7 +192,7 @@ async fn phase(
     client: &reqwest::Client,
     windows: Vec<Window>,
     spec: Phase,
-) -> (i32, Vec<Window>, stats::Report) {
+) -> (i32, Vec<Window>, stats::Report, u64) {
     let started = Instant::now();
     let shared = Arc::new(Shared {
         endpoints: invocation.endpoints.clone(),
@@ -202,7 +253,8 @@ async fn phase(
         &tally,
         latencies,
     );
-    (report.exit_code, windows, report)
+    let issued = shared.issued.load(Ordering::Relaxed);
+    (report.exit_code, windows, report, issued)
 }
 
 async fn worker(shared: Arc<Shared>, mut window: Window) -> Window {
@@ -269,12 +321,14 @@ async fn execute(
     let signed = sigv4::sign(&SignInput {
         method: if shared.put { "PUT" } else { "GET" },
         canonical_uri: &uri,
+        query: &[],
         host: &endpoint.host_header(),
         region: &shared.region,
         access_key: &shared.access_key,
         secret_key: &shared.secret_key,
         headers: &refs,
         now: std::time::SystemTime::now(),
+        payload_hash: None,
     })?;
 
     let method = if shared.put {
@@ -416,7 +470,7 @@ fn http_client(invocation: &Invocation) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(invocation.concurrent)
+        .pool_max_idle_per_host(invocation.concurrent.max(invocation.cleanup_concurrency))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120));
     if invocation.insecure {

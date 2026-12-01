@@ -15,6 +15,9 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct SignInput<'a> {
     pub method: &'a str,
     pub canonical_uri: &'a str,
+    /// Raw query parameters. Names and values are encoded and sorted.
+    /// An empty slice is the data path (no query string).
+    pub query: &'a [(&'a str, &'a str)],
     pub host: &'a str,
     pub region: &'a str,
     pub access_key: &'a str,
@@ -23,20 +26,24 @@ pub struct SignInput<'a> {
     /// Names are lowercased. Every one of them is signed.
     pub headers: &'a [(&'a str, &'a str)],
     pub now: SystemTime,
+    /// Hex SHA-256 of the body. `None` signs `UNSIGNED-PAYLOAD`, which is
+    /// what the RDMA data path uses because the bytes are not in the body.
+    pub payload_hash: Option<&'a str>,
 }
 
 pub struct Signature {
     pub authorization: String,
     pub amz_date: String,
-    pub payload_hash: &'static str,
+    pub payload_hash: String,
     pub canonical_request: String,
 }
 
 pub fn sign(input: &SignInput<'_>) -> Result<Signature, String> {
     let (amz_date, date_stamp) = amz_timestamps(input.now)?;
+    let payload_hash = input.payload_hash.unwrap_or(PAYLOAD_HASH);
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     headers.insert("host".to_string(), input.host.to_string());
-    headers.insert("x-amz-content-sha256".to_string(), PAYLOAD_HASH.to_string());
+    headers.insert("x-amz-content-sha256".to_string(), payload_hash.to_string());
     headers.insert("x-amz-date".to_string(), amz_date.clone());
     for (name, value) in input.headers {
         let name = name.to_ascii_lowercase();
@@ -55,8 +62,9 @@ pub fn sign(input: &SignInput<'_>) -> Result<Signature, String> {
         canonical_headers.push('\n');
     }
 
+    let query = canonical_query(input.query);
     let canonical_request = format!(
-        "{method}\n{uri}\n\n{canonical_headers}\n{signed_headers}\n{PAYLOAD_HASH}",
+        "{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
         method = input.method,
         uri = input.canonical_uri,
     );
@@ -74,9 +82,42 @@ pub fn sign(input: &SignInput<'_>) -> Result<Signature, String> {
     Ok(Signature {
         authorization,
         amz_date,
-        payload_hash: PAYLOAD_HASH,
+        payload_hash: payload_hash.to_string(),
         canonical_request,
     })
+}
+
+/// Percent-encode a query component. `/` is encoded; the path encoder leaves it.
+pub fn uri_encode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// AWS canonical query string. Parameters are encoded, then sorted.
+/// An empty value still keeps the `=`, so `delete` becomes `delete=`.
+pub fn canonical_query(params: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<(String, String)> = params
+        .iter()
+        .map(|(name, value)| (uri_encode(name), uri_encode(value)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&sha256(data))
 }
 
 /// Encode a path, leaving `/` so key prefixes stay path segments.
@@ -198,12 +239,14 @@ mod tests {
         let signed = sign(&SignInput {
             method: "PUT",
             canonical_uri: "/bucket/key",
+            query: &[],
             host: "10.0.0.1:9000",
             region: "us-east-1",
             access_key: "rustfsadmin",
             secret_key: "rustfsadmin",
             headers: &headers,
             now: when,
+            payload_hash: None,
         })
         .unwrap();
         assert_eq!(signed.payload_hash, "UNSIGNED-PAYLOAD");
@@ -228,5 +271,59 @@ mod tests {
             "/bench/s3wrk/4194304/0000000000000001"
         );
         assert_eq!(object_uri("a b", "k y"), "/a%20b/k%20y");
+    }
+
+    #[test]
+    fn canonical_query_sorts_and_encodes_slashes() {
+        assert_eq!(canonical_query(&[]), "");
+        assert_eq!(canonical_query(&[("delete", "")]), "delete=");
+        assert_eq!(
+            canonical_query(&[
+                ("prefix", "s3wrk/4194304/"),
+                ("list-type", "2"),
+                ("max-keys", "1000"),
+            ]),
+            "list-type=2&max-keys=1000&prefix=s3wrk%2F4194304%2F"
+        );
+        assert_eq!(uri_encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn control_plane_signs_the_query_and_the_body_hash() {
+        let when = UNIX_EPOCH + Duration::from_secs(1_369_353_600);
+        let hash = sha256_hex(b"");
+        let signed = sign(&SignInput {
+            method: "GET",
+            canonical_uri: "/s3wrk-rustfs-bench",
+            query: &[
+                ("list-type", "2"),
+                ("max-keys", "1000"),
+                ("prefix", "s3wrk/1048576/"),
+            ],
+            host: "10.0.0.1:9000",
+            region: "us-east-1",
+            access_key: "rustfsadmin",
+            secret_key: "rustfsadmin",
+            headers: &[],
+            now: when,
+            payload_hash: Some(&hash),
+        })
+        .unwrap();
+        assert!(signed.canonical_request.starts_with(
+            "GET\n/s3wrk-rustfs-bench\nlist-type=2&max-keys=1000&prefix=s3wrk%2F1048576%2F\n"
+        ));
+        assert!(signed
+            .canonical_request
+            .contains(&format!("x-amz-content-sha256:{hash}\n")));
+        assert!(signed.canonical_request.ends_with(&hash));
+        assert_eq!(signed.payload_hash, hash);
+        assert_ne!(signed.payload_hash, "UNSIGNED-PAYLOAD");
+        assert!(signed
+            .authorization
+            .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
     }
 }
