@@ -1,0 +1,532 @@
+//! Warp-like command line. Hosts are node data addresses, not a VIP.
+
+use crate::size;
+use clap::{Args, Parser, Subcommand};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub scheme: Scheme,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// Host header, including the port, which is what SigV4 signs.
+    pub fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn origin(&self) -> String {
+        format!("{}://{}", self.scheme.as_str(), self.host_header())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Put,
+    Get,
+    Prepare,
+}
+
+impl Op {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Put => "put",
+            Self::Get => "get",
+            Self::Prepare => "prepare",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub op: Op,
+    pub endpoints: Vec<Endpoint>,
+    pub access_key: String,
+    pub secret_key: String,
+    pub bucket: String,
+    pub object_size: u64,
+    pub window: u64,
+    pub concurrent: usize,
+    /// Wall-clock limit. Absent means stop after `objects` operations.
+    pub duration: Option<Duration>,
+    /// Working-set size. For a counted run it is also the operation limit.
+    pub objects: Option<u64>,
+    pub region: String,
+    pub insecure: bool,
+    pub json: bool,
+    pub prefix: String,
+    /// `get --prepare`: write the working set over RDMA, then time the reads.
+    pub prepare_first: bool,
+}
+
+pub fn from_env() -> Result<Invocation, String> {
+    from_args(std::env::args_os())
+}
+
+pub fn from_args<I, T>(args: I) -> Result<Invocation, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => invocation(cli),
+        Err(err) => {
+            if err.use_stderr() {
+                Err(err.to_string())
+            } else {
+                // Help and version. Print and leave the process with status 0
+                // by using a sentinel the caller treats as success text.
+                print!("{err}");
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "s3wrk",
+    version,
+    about = "Benchmark RustFS S3-over-RDMA on NIXL/UCX",
+    long_about = "Warp-style put and get against RustFS S3-over-RDMA (NIXL/UCX).\n\
+Path-style addressing. Pass node data IPs to --host, not a VIP.\n\
+This is not MinIO warp --rdma."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// PUT objects over RDMA until --duration elapses or --objects is reached.
+    Put(Common),
+    /// GET a working set written by prepare (or by get --prepare).
+    Get(GetArgs),
+    /// Write --objects keys over RDMA. Not timed. A later get reads them.
+    Prepare(Common),
+}
+
+#[derive(Args, Debug)]
+struct GetArgs {
+    #[command(flatten)]
+    common: Common,
+    /// PUT the working set over RDMA before the measured GET.
+    #[arg(long)]
+    prepare: bool,
+}
+
+#[derive(Args, Debug)]
+struct Common {
+    /// Node data address. Repeat the flag or separate addresses with commas.
+    /// `host`, `host:port` (default port 9000), or an http(s) URL. Not a VIP.
+    #[arg(long = "host", value_delimiter = ',', action = clap::ArgAction::Append)]
+    host: Vec<String>,
+    #[arg(long = "access-key")]
+    access_key: Option<String>,
+    #[arg(long = "secret-key")]
+    secret_key: Option<String>,
+    #[arg(long)]
+    bucket: String,
+    /// Object size: 1MiB, 4MiB, 64MiB, or a byte count. Maximum 64 MiB.
+    #[arg(long = "obj.size", value_name = "SIZE")]
+    obj_size: String,
+    /// In-flight RDMA operations, and registered windows.
+    #[arg(long, default_value_t = 1)]
+    concurrent: usize,
+    /// Measured run length, for example 60s, 5m, or 1h.
+    #[arg(long)]
+    duration: Option<String>,
+    /// Working-set size. Without --duration, the exact number of operations.
+    #[arg(long)]
+    objects: Option<u64>,
+    #[arg(long, default_value = "us-east-1")]
+    region: String,
+    /// Use HTTPS for hosts that do not already name a scheme.
+    #[arg(long)]
+    tls: bool,
+    /// Do not verify TLS certificates.
+    #[arg(long)]
+    insecure: bool,
+    /// Print the summary as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Key prefix shared by prepare and get.
+    #[arg(long, default_value = "s3wrk")]
+    prefix: String,
+}
+
+fn invocation(cli: Cli) -> Result<Invocation, String> {
+    let (op, common, prepare_first) = match cli.command {
+        Command::Put(common) => (Op::Put, common, false),
+        Command::Prepare(common) => (Op::Prepare, common, false),
+        Command::Get(get) => (Op::Get, get.common, get.prepare),
+    };
+    let endpoints = endpoints_from(&common.host, common.tls)?;
+    let access_key = required_secret(
+        common.access_key,
+        &["S3WRK_ACCESS_KEY", "AWS_ACCESS_KEY_ID"],
+        "--access-key",
+    )?;
+    let secret_key = required_secret(
+        common.secret_key,
+        &["S3WRK_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"],
+        "--secret-key",
+    )?;
+    let object_size = size::parse_size(&common.obj_size)?;
+    size::check_object_size(object_size)?;
+    if common.concurrent == 0 {
+        return Err("--concurrent must be at least 1".into());
+    }
+    if common.bucket.is_empty() || common.bucket.contains('/') {
+        return Err("--bucket must be a single path segment".into());
+    }
+    if common.prefix.is_empty() {
+        return Err("--prefix must not be empty".into());
+    }
+    let duration = match common.duration.as_deref() {
+        Some(text) => Some(size::parse_duration(text)?),
+        None => None,
+    };
+    if let Some(objects) = common.objects {
+        if objects == 0 {
+            return Err("--objects must be at least 1".into());
+        }
+    }
+    match op {
+        Op::Prepare => {
+            if common.objects.is_none() {
+                return Err("prepare requires --objects, the number of keys to write".into());
+            }
+            if duration.is_some() {
+                return Err("prepare is not timed; omit --duration".into());
+            }
+        }
+        Op::Get => {
+            if common.objects.is_none() {
+                return Err(
+                    "get requires --objects, the prepared working set (or use get --prepare)"
+                        .into(),
+                );
+            }
+        }
+        Op::Put => {}
+    }
+    if prepare_first && common.objects.is_none() {
+        return Err("get --prepare requires --objects".into());
+    }
+    // A put with neither bound would run until killed. Default to one minute,
+    // matching a short warp invocation. An explicit --objects run stays counted.
+    let duration = if op == Op::Put && duration.is_none() && common.objects.is_none() {
+        Some(Duration::from_secs(60))
+    } else {
+        duration
+    };
+
+    Ok(Invocation {
+        op,
+        endpoints,
+        access_key,
+        secret_key,
+        bucket: common.bucket,
+        object_size,
+        window: size::window_bytes(object_size),
+        concurrent: common.concurrent,
+        duration,
+        objects: common.objects,
+        region: common.region,
+        insecure: common.insecure,
+        json: common.json,
+        prefix: common.prefix,
+        prepare_first,
+    })
+}
+
+fn endpoints_from(raw_hosts: &[String], tls: bool) -> Result<Vec<Endpoint>, String> {
+    let mut raw = raw_hosts.to_vec();
+    if raw.is_empty() {
+        if let Ok(env) = std::env::var("S3WRK_HOST") {
+            raw.extend(env.split(',').map(|part| part.to_string()));
+        }
+    }
+    let mut endpoints = Vec::new();
+    for item in raw {
+        for piece in item.split(',') {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            endpoints.push(parse_host(piece, tls)?);
+        }
+    }
+    if endpoints.is_empty() {
+        return Err("--host is required (node data IP:port, repeatable or comma-separated)".into());
+    }
+    Ok(endpoints)
+}
+
+pub fn parse_host(raw: &str, tls_default: bool) -> Result<Endpoint, String> {
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Err("empty --host".into());
+    }
+    if raw.contains('/') && !raw.starts_with("http://") && !raw.starts_with("https://") {
+        return Err(format!(
+            "host {raw:?} contains a path; pass the node address to --host and the bucket to --bucket"
+        ));
+    }
+    let (scheme, authority) = if let Some(rest) = raw.strip_prefix("https://") {
+        (Scheme::Https, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (Scheme::Http, rest)
+    } else if tls_default {
+        (Scheme::Https, raw)
+    } else {
+        (Scheme::Http, raw)
+    };
+    let authority = authority.trim_end_matches('/');
+    if authority.contains('/') {
+        return Err(format!(
+            "host {raw:?} contains a path; s3wrk always uses path-style /bucket/key"
+        ));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            let port = parse_port(port, raw)?;
+            if host.is_empty() {
+                return Err(format!("empty host in {raw:?}"));
+            }
+            return Ok(Endpoint {
+                scheme,
+                host: host.to_string(),
+                port,
+            });
+        }
+        if let Some(host) = rest.strip_suffix(']') {
+            if host.is_empty() {
+                return Err(format!("empty host in {raw:?}"));
+            }
+            return Ok(Endpoint {
+                scheme,
+                host: host.to_string(),
+                port: 9000,
+            });
+        }
+        return Err(format!("invalid IPv6 host {raw:?}"));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Endpoint {
+                scheme,
+                host: host.to_string(),
+                port: parse_port(port, raw)?,
+            });
+        }
+    }
+    Ok(Endpoint {
+        scheme,
+        host: authority.to_string(),
+        port: 9000,
+    })
+}
+
+fn parse_port(port: &str, raw: &str) -> Result<u16, String> {
+    port.parse::<u16>()
+        .map_err(|_| format!("invalid port in {raw:?}"))
+}
+
+fn required_secret(flag: Option<String>, env_vars: &[&str], name: &str) -> Result<String, String> {
+    if let Some(value) = flag.filter(|value| !value.is_empty()) {
+        return Ok(value);
+    }
+    for var in env_vars {
+        if let Ok(value) = std::env::var(var) {
+            if !value.is_empty() {
+                return Ok(value);
+            }
+        }
+    }
+    Err(format!("{name} is required"))
+}
+
+/// Object key shared by prepare, put, and get.
+pub fn object_key(prefix: &str, size: u64, index: u64) -> String {
+    format!("{prefix}/{size}/{index:016}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Invocation {
+        from_args(args).unwrap_or_else(|err| panic!("parse failed: {err}"))
+    }
+
+    #[test]
+    fn put_accepts_repeated_and_comma_separated_hosts() {
+        let inv = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1,10.0.0.2:9001",
+            "--host",
+            "https://10.0.0.3:9443",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "4MiB",
+            "--concurrent",
+            "64",
+            "--duration",
+            "30s",
+            "--region",
+            "us-east-1",
+            "--json",
+        ]);
+        assert_eq!(inv.op, Op::Put);
+        assert_eq!(inv.endpoints.len(), 3);
+        assert_eq!(inv.endpoints[0].host, "10.0.0.1");
+        assert_eq!(inv.endpoints[0].port, 9000);
+        assert_eq!(inv.endpoints[0].scheme, Scheme::Http);
+        assert_eq!(inv.endpoints[1].port, 9001);
+        assert_eq!(inv.endpoints[2].scheme, Scheme::Https);
+        assert_eq!(inv.endpoints[2].port, 9443);
+        assert_eq!(inv.endpoints[2].host_header(), "10.0.0.3:9443");
+        assert_eq!(inv.object_size, 4 * 1024 * 1024);
+        assert_eq!(inv.window, 4 * 1024 * 1024);
+        assert_eq!(inv.concurrent, 64);
+        assert_eq!(inv.duration, Some(Duration::from_secs(30)));
+        assert!(inv.json);
+        assert!(!inv.prepare_first);
+    }
+
+    #[test]
+    fn tls_flag_and_fixed_count_get_with_prepare() {
+        let inv = parse(&[
+            "s3wrk",
+            "get",
+            "--prepare",
+            "--host",
+            "10.0.0.8",
+            "--tls",
+            "--insecure",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+            "--objects",
+            "128",
+            "--concurrent",
+            "8",
+        ]);
+        assert_eq!(inv.op, Op::Get);
+        assert!(inv.prepare_first);
+        assert!(inv.insecure);
+        assert_eq!(inv.endpoints[0].scheme, Scheme::Https);
+        assert_eq!(inv.endpoints[0].port, 9000);
+        assert_eq!(inv.objects, Some(128));
+        assert!(inv.duration.is_none());
+        assert_eq!(inv.object_size, 1024 * 1024);
+    }
+
+    #[test]
+    fn prepare_requires_objects_and_rejects_oversized_objects() {
+        let err = from_args([
+            "s3wrk",
+            "prepare",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "1MiB",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--objects"), "{err}");
+
+        let err = from_args([
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "65MiB",
+            "--objects",
+            "1",
+        ])
+        .unwrap_err();
+        assert!(err.contains("64 MiB"), "{err}");
+    }
+
+    #[test]
+    fn ipv6_host_and_object_key_are_stable() {
+        let endpoint = parse_host("[2001:db8::1]:9000", false).unwrap();
+        assert_eq!(endpoint.host, "2001:db8::1");
+        assert_eq!(endpoint.port, 9000);
+        assert_eq!(endpoint.host_header(), "[2001:db8::1]:9000");
+        assert_eq!(
+            object_key("s3wrk", 4_194_304, 7),
+            "s3wrk/4194304/0000000000000007"
+        );
+    }
+
+    #[test]
+    fn put_without_a_bound_defaults_to_one_minute() {
+        let inv = parse(&[
+            "s3wrk",
+            "put",
+            "--host",
+            "10.0.0.1:9000",
+            "--access-key",
+            "ak",
+            "--secret-key",
+            "sk",
+            "--bucket",
+            "bench",
+            "--obj.size",
+            "64MiB",
+        ]);
+        assert_eq!(inv.duration, Some(Duration::from_secs(60)));
+        assert_eq!(inv.window, 64 * 1024 * 1024);
+        assert_eq!(inv.concurrent, 1);
+    }
+}

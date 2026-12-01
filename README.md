@@ -1,2 +1,139 @@
 # s3wrk
-Benchmark testing for RustFS RDMA.
+
+`s3wrk` is a warp-style benchmark for [RustFS](https://github.com/rustfs/rustfs) S3-over-RDMA on NIXL/UCX. It signs an ordinary S3 request (SigV4, `UNSIGNED-PAYLOAD`) with an empty HTTP body and a registered host buffer. The RustFS server moves the object with NIXL; the HTTP body of a successful transfer stays empty.
+
+This is the RustFS NIXL path, the same one as `rc --data-transport rdma --rdma-backend nixl`. It is not MinIO AIStor. **`warp --rdma` speaks a different protocol and must not be used against this path.**
+
+The wire contract is the one in the RustFS operations guide: [S3-over-RDMA on NIXL/UCX](https://github.com/rustfs/rustfs/blob/main/docs/operations/nixl-s3-over-rdma.md). Buffer registration follows the native client in [rustfs/cli](https://github.com/rustfs/cli) (`docs/rdma-build.md`, `nixl/`).
+
+## What a request does
+
+Each in-flight operation uses one registered DRAM window. Windows are sized to the next power of two that fits the object, with a 1 MiB minimum and a 64 MiB maximum, and are reused for the whole run. Payloads are generated in memory. No GPU is required.
+
+The client sends:
+
+| Header | Value |
+|---|---|
+| `x-rustfs-nixl-agent` | This process's NIXL agent name |
+| `x-rustfs-nixl-metadata` | Base64 of `get_local_md`, on every request |
+| `x-rustfs-nixl-buffer` | `dram:0:<address>:<length>` |
+
+A completed transfer responds with `x-amz-rdma-reply` (`200` for a full object, `206` for a range) and `x-amz-rdma-bytes-transferred`, and an empty body. If those reply headers are missing, RustFS silently serves a normal HTTP GET, and an empty-body PUT becomes a 0-byte write. `s3wrk` counts that as a failed operation. It never treats it as success and it never falls back to HTTP.
+
+Addressing is path-style. `--host` takes node data IPs (repeat the flag or separate them with commas), not a VIP. Requests round-robin across that list so each transfer is aimed at a node you named.
+
+## Build on Linux
+
+Build against NIXL 1.5.2 and UCX. You need a current stable Rust (1.88 or newer; the NIXL bindings want 1.89), `g++`, and `libclang` (bindgen). The NIXL crate is the same `nixl-sys` revision RustFS links, pinned in `Cargo.toml`.
+
+Debian and Ubuntu install NIXL into a multiarch library directory, not `lib/` at the top of the prefix:
+
+```text
+/opt/nvidia/nvda_nixl/include
+/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu/libnixl.so
+/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu/plugins/libplugin_UCX.so
+/opt/ucx/lib
+```
+
+`lib64` is the usual layout on RHEL. The `nixl-sys` build script picks the directory from the distro.
+
+```bash
+export NIXL_PREFIX=/opt/nvidia/nvda_nixl
+export NIXL_NO_STUBS_FALLBACK=1
+export LD_LIBRARY_PATH="$NIXL_PREFIX/lib/x86_64-linux-gnu:/opt/ucx/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/x86_64-linux-gnu/plugins"
+# nixl-sys compiles a small C++ wrapper. Point CXX at g++ if `c++` is Clang
+# and cannot see the libstdc++ headers.
+export CXX="${CXX:-g++}"
+ulimit -l unlimited
+
+./scripts/build.sh --release
+# binary: target/release/s3wrk
+```
+
+`scripts/build.sh` defaults `NIXL_PREFIX` to `/opt/nvidia/nvda_nixl`, forces `NIXL_NO_STUBS_FALLBACK=1`, and builds with `--features nixl`. A missing header or `libnixl.so` fails compilation. `NIXL_NO_STUBS_FALLBACK=1` without `--features nixl` also fails the build, so a production environment cannot silently produce a stub.
+
+`cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket. The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails.
+
+`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing, size and duration parsing, the window size class, SigV4, reply-header handling, and the summary.
+
+Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
+
+## Run
+
+The bucket must already exist. `s3wrk` does not create or delete it. Credentials may be passed as flags or as `S3WRK_ACCESS_KEY` / `AWS_ACCESS_KEY_ID` and `S3WRK_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`. `S3WRK_HOST` is the fallback for `--host`.
+
+Objects larger than 64 MiB are rejected: one request maps to one registered window.
+
+```bash
+# 1 MiB, 4 MiB, and 64 MiB writes at 64 in flight.
+# Replace the addresses with the storage nodes' data IPs.
+HOSTS=10.0.1.11:9000,10.0.1.12:9000
+COMMON=(
+  --host "$HOSTS"
+  --access-key "$AWS_ACCESS_KEY_ID"
+  --secret-key "$AWS_SECRET_ACCESS_KEY"
+  --bucket s3wrk-bench
+  --concurrent 64
+  --duration 60s
+)
+
+./target/release/s3wrk put "${COMMON[@]}" --obj.size 1MiB
+./target/release/s3wrk put "${COMMON[@]}" --obj.size 4MiB
+./target/release/s3wrk put "${COMMON[@]}" --obj.size 64MiB
+```
+
+`prepare` writes a working set over RDMA. `get` reads it. `get --prepare` does both, and only the read is the measured report.
+
+```bash
+./target/release/s3wrk prepare \
+  --host "$HOSTS" \
+  --access-key "$AWS_ACCESS_KEY_ID" \
+  --secret-key "$AWS_SECRET_ACCESS_KEY" \
+  --bucket s3wrk-bench \
+  --obj.size 4MiB \
+  --objects 1024 \
+  --concurrent 64
+
+./target/release/s3wrk get \
+  --host "$HOSTS" \
+  --access-key "$AWS_ACCESS_KEY_ID" \
+  --secret-key "$AWS_SECRET_ACCESS_KEY" \
+  --bucket s3wrk-bench \
+  --obj.size 4MiB \
+  --objects 1024 \
+  --concurrent 64 \
+  --duration 60s
+
+./target/release/s3wrk get --prepare \
+  --host 10.0.1.11:9000 \
+  --access-key "$AWS_ACCESS_KEY_ID" \
+  --secret-key "$AWS_SECRET_ACCESS_KEY" \
+  --bucket s3wrk-bench \
+  --obj.size 64MiB \
+  --objects 256 \
+  --concurrent 64 \
+  --duration 60s
+```
+
+`--objects` without `--duration` is a fixed-count run (that many PUTs, or that many GETs of the prepared set). With `--duration`, `--objects` is the working-set size for GET and the operation cap for PUT. Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count.
+
+`--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON.
+
+A missing receipt on PUT may already have stored a 0-byte object. Point the tool at a bucket you can throw away.
+
+## Summary and exit codes
+
+A finished run prints the operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures), throughput in MiB/s or GiB/s, objects/s, and latency p50/p90/p99/max.
+
+| Exit | When |
+|---|---|
+| 0 | At least one response carried an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. Individual non-2xx failures are still counted in the summary. |
+| 1 | Usage error, stub build, or NIXL init failure. No benchmark traffic was sent. |
+| 2 | The run finished, but no operation had an RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. |
+
+## Tests
+
+```bash
+cargo test
+```
