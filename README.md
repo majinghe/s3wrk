@@ -150,7 +150,7 @@ COMMON=(
 
 Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count. Post-run cleanup deletes that `{prefix}/{size}/` prefix, not the whole bucket.
 
-`--transport` is `rdma` or `http` (default `rdma`). It is accepted before the subcommand and on `put`, `get`, and `prepare`. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
+`--transport` is `rdma` or `http` (default `rdma`). It is accepted before the subcommand and on `put`, `get`, and `prepare`. `--warmup` runs unmeasured traffic before the timed/counted window starts (for example `--warmup 5s`). `--nixl-workers` (default `1`) and `--pthr-delay-us` (default `0`) tune the NIXL/UCX agent on RDMA runs. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
 A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under `{prefix}/{size}/` after `put` and `get`. Do not point s3wrk at a bucket whose other keys share that prefix, unless `--noclear` is set.
 
@@ -160,9 +160,9 @@ A finished run prints the transport (`rdma` or `http`), operation, object size, 
 
 | Exit | When |
 |---|---|
-| 0 | RDMA: at least one response carried an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. HTTP: at least one transfer succeeded. Individual failures are still counted in the summary. |
+| 0 | RDMA: at least one operation succeeded with an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. HTTP: at least one transfer succeeded. Individual failures are still counted in the summary. |
 | 1 | Usage error, stub build or NIXL init failure (`--transport rdma` only), or the bucket could not be created. No benchmark traffic was sent. |
-| 2 | RDMA: the run finished, but no operation had an RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. HTTP: the run finished with no successful transfer. HTTP does not use the receipt rule. |
+| 2 | RDMA: the run finished with no successful operation, no RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. HTTP: the run finished with no successful transfer. HTTP does not use the receipt rule. |
 
 ## Tests
 

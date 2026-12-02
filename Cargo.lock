@@ -1298,6 +1298,7 @@ dependencies = [
  "clap",
  "hmac",
  "http",
+ "libc",
  "md-5",
  "nixl-sys",
  "reqwest",

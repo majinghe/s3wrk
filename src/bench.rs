@@ -4,15 +4,15 @@
 //! never copies the object through the HTTP body. `--transport http` sends one
 //! pre-allocated buffer in the request body and does not open a NIXL agent.
 
-use crate::cli::{object_key, Endpoint, Invocation, Op, Transport};
+use crate::cli::{object_key, Invocation, Op, Transport};
 use crate::engine::{RuntimeParts, Window};
-use crate::sigv4::{self, SignInput};
+use crate::sigv4::{self, Signer};
 use crate::stats::{self, Tally};
 use crate::wire::{self, Outcome};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
     if invocation.transport != Transport::Rdma {
@@ -139,6 +139,7 @@ async fn drive(
                 put: true,
                 limit: invocation.objects,
                 duration: None,
+                warmup: None,
                 keys: ReadSet::Sequential,
             },
         )
@@ -167,6 +168,7 @@ async fn drive(
             put: true,
             limit: invocation.objects,
             duration: None,
+            warmup: None,
             keys: ReadSet::Sequential,
         },
         Op::Put => Phase {
@@ -176,6 +178,7 @@ async fn drive(
             // 3000 must not stop a timed put early.
             limit: invocation.objects,
             duration: invocation.duration,
+            warmup: invocation.warmup,
             keys: ReadSet::Sequential,
         },
         Op::Get => {
@@ -197,6 +200,7 @@ async fn drive(
                 put: false,
                 limit,
                 duration: invocation.duration,
+                warmup: invocation.warmup,
                 keys,
             }
         }
@@ -267,7 +271,8 @@ struct Phase {
     name: &'static str,
     put: bool,
     limit: Option<u64>,
-    duration: Option<std::time::Duration>,
+    duration: Option<Duration>,
+    warmup: Option<Duration>,
     keys: ReadSet,
 }
 
@@ -329,6 +334,11 @@ fn emit(invocation: &Invocation, report: &stats::Report) {
     }
 }
 
+struct EndpointTarget {
+    origin: String,
+    host_header: String,
+}
+
 async fn phase(
     invocation: &Invocation,
     client: &reqwest::Client,
@@ -337,27 +347,39 @@ async fn phase(
     spec: Phase,
 ) -> (i32, Vec<Window>, stats::Report, Vec<u64>) {
     let started = Instant::now();
+    let measure_start = started + spec.warmup.unwrap_or(Duration::ZERO);
+    let deadline = spec.duration.map(|duration| measure_start + duration);
+    let endpoints: Vec<EndpointTarget> = invocation
+        .endpoints
+        .iter()
+        .map(|ep| EndpointTarget {
+            origin: ep.origin(),
+            host_header: ep.host_header(),
+        })
+        .collect();
     let shared = Arc::new(Shared {
-        endpoints: invocation.endpoints.clone(),
+        endpoints,
         access_key: invocation.access_key.clone(),
         secret_key: invocation.secret_key.clone(),
         region: invocation.region.clone(),
         bucket: invocation.bucket.clone(),
         prefix: invocation.prefix.clone(),
         object_size: invocation.object_size,
+        object_size_str: invocation.object_size.to_string(),
         client: client.clone(),
         mode: mode.clone(),
         put: spec.put,
         limit: spec.limit,
         keys: spec.keys,
-        deadline: spec.duration.map(|duration| started + duration),
+        measure_start,
+        deadline,
         issued: AtomicU64::new(0),
+        measured_issued: AtomicU64::new(0),
         successful: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         missing_reply: AtomicU64::new(0),
         missing_reply_2xx: AtomicU64::new(0),
         rdma_receipts: AtomicU64::new(0),
-        latencies_ns: Mutex::new(Vec::new()),
         errors: Mutex::new(Vec::new()),
     });
 
@@ -372,17 +394,29 @@ async fn phase(
     }
     let mut windows = Vec::with_capacity(joins.len());
     let mut created = Vec::new();
+    let mut latencies = Vec::new();
     for join in joins {
         match join.await {
-            Ok((Some(window), keys)) => {
+            Ok((Some(window), keys, worker_latencies)) => {
                 windows.push(window);
                 created.extend(keys);
+                latencies.extend(worker_latencies);
             }
-            Ok((None, keys)) => created.extend(keys),
+            Ok((None, keys, worker_latencies)) => {
+                created.extend(keys);
+                latencies.extend(worker_latencies);
+            }
             Err(err) => eprintln!("s3wrk: worker stopped: {err}"),
         }
     }
-    let elapsed = started.elapsed();
+    let finished = Instant::now();
+    // Freeze the measured interval at `deadline` so a slow tail request that
+    // finishes after the timed window cannot dilute steady-state throughput.
+    let effective_end = match deadline {
+        Some(limit_time) => finished.min(limit_time),
+        None => finished,
+    };
+    let elapsed = effective_end.saturating_duration_since(measure_start);
     let tally = shared.tally();
     {
         let errors = shared.errors.lock().unwrap_or_else(|err| err.into_inner());
@@ -390,12 +424,6 @@ async fn phase(
             eprintln!("s3wrk: {message}");
         }
     }
-    let latencies = std::mem::take(
-        &mut *shared
-            .latencies_ns
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()),
-    );
     let report = stats::report(
         spec.name,
         invocation.transport,
@@ -408,93 +436,127 @@ async fn phase(
     (report.exit_code, windows, report, created)
 }
 
-async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> (Option<Window>, Vec<u64>) {
+async fn worker(
+    shared: Arc<Shared>,
+    window: Option<Window>,
+) -> (Option<Window>, Vec<u64>, Vec<u64>) {
     // Local to the worker. Failures are not recorded, so a 503 storm does not
     // allocate an index per attempt. Only a successful PUT/prepare is a key.
     let mut created = Vec::new();
-    while let Some(index) = shared.next_index() {
-        let started = Instant::now();
-        let key_index = shared.keys.object_index(index);
-        let endpoint = shared.endpoints[index as usize % shared.endpoints.len()].clone();
-        let origin = endpoint.origin();
-        let key = object_key(&shared.prefix, shared.object_size, key_index);
-        match execute(&shared, window.as_mut(), &endpoint, &key).await {
-            Ok(outcome) => {
-                if shared.put && outcome.is_success() {
-                    created.push(key_index);
-                }
-                let elapsed = started.elapsed().as_nanos() as u64;
-                shared.record(outcome, elapsed, &origin, &key);
-            }
+    // Per-worker latency buffer avoids global Mutex contention on every op.
+    let mut latencies = Vec::new();
+    let mut signer = Signer::new(&shared.access_key, &shared.secret_key, &shared.region);
+    let dram_buf = match (&shared.mode, window.as_ref()) {
+        (Mode::Rdma { .. }, Some(win)) => match wire::dram_buffer(win.addr(), shared.object_size) {
+            Ok(buf) => Some(buf),
             Err(err) => {
                 let mut tally = Tally::default();
                 tally.account_transport_error();
                 shared.add_tally(&tally);
-                shared.push_error(format!(
-                    "{} {origin} {key}: {err}",
-                    if shared.put { "PUT" } else { "GET" }
-                ));
+                shared.push_error(err);
+                return (window, created, latencies);
+            }
+        },
+        _ => None,
+    };
+    while let Some(index) = shared.next_index() {
+        let key_index = shared.keys.object_index(index);
+        let endpoint = &shared.endpoints[index as usize % shared.endpoints.len()];
+        let key = object_key(&shared.prefix, shared.object_size, key_index);
+        match execute(&shared, &mut signer, dram_buf.as_deref(), endpoint, &key).await {
+            Ok((outcome, elapsed_ns, completed_at)) => {
+                if shared.put && outcome.is_success() {
+                    created.push(key_index);
+                }
+                if shared.in_measurement_window(completed_at) {
+                    if outcome.is_success() {
+                        latencies.push(elapsed_ns);
+                    }
+                    shared.record(outcome, &endpoint.origin, &key);
+                }
+            }
+            Err((err, completed_at)) => {
+                if shared.in_measurement_window(completed_at) {
+                    let mut tally = Tally::default();
+                    tally.account_transport_error();
+                    shared.add_tally(&tally);
+                    shared.push_error(format!(
+                        "{} {} {key}: {err}",
+                        if shared.put { "PUT" } else { "GET" },
+                        endpoint.origin,
+                    ));
+                }
             }
         }
     }
-    (window, created)
+    (window, created, latencies)
 }
 
 async fn execute(
     shared: &Shared,
-    window: Option<&mut Window>,
-    endpoint: &Endpoint,
+    signer: &mut Signer,
+    dram_buf: Option<&str>,
+    endpoint: &EndpointTarget,
     key: &str,
-) -> Result<Outcome, String> {
+) -> Result<(Outcome, u64, Instant), (String, Instant)> {
     match &shared.mode {
         Mode::Rdma { .. } => {
-            let Some(window) = window else {
-                return Err("internal: RDMA worker is missing its window".into());
+            let Some(buffer) = dram_buf else {
+                return Err((
+                    "internal: RDMA worker is missing its window".into(),
+                    Instant::now(),
+                ));
             };
-            execute_rdma(shared, window, endpoint, key).await
+            execute_rdma(shared, signer, buffer, endpoint, key).await
         }
-        Mode::Http { .. } => execute_http(shared, endpoint, key).await,
+        Mode::Http { .. } => execute_http(shared, signer, endpoint, key).await,
     }
 }
 
 async fn execute_rdma(
     shared: &Shared,
-    window: &mut Window,
-    endpoint: &Endpoint,
+    signer: &mut Signer,
+    buffer: &str,
+    endpoint: &EndpointTarget,
     key: &str,
-) -> Result<Outcome, String> {
+) -> Result<(Outcome, u64, Instant), (String, Instant)> {
     let (agent_name, metadata_b64) = match &shared.mode {
         Mode::Rdma {
             agent_name,
             metadata_b64,
         } => (agent_name.as_str(), metadata_b64.as_str()),
         Mode::Http { .. } => {
-            return Err("internal: RDMA request while transport is http".into());
+            return Err((
+                "internal: RDMA request while transport is http".into(),
+                Instant::now(),
+            ));
         }
     };
     let uri = sigv4::object_uri(&shared.bucket, key);
-    let url = format!("{}{uri}", endpoint.origin());
-    let buffer = wire::dram_buffer(window.addr(), shared.object_size)?;
-    // The payload already sits in the window. Touch the prefix so the
-    // compiler cannot treat the registered memory as unused.
-    let _ = window.bytes_mut(shared.object_size as usize);
-    let owned = rdma_request_headers(agent_name, metadata_b64, &buffer, shared.put);
-    let refs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let signed = sigv4::sign(&SignInput {
-        method: if shared.put { "PUT" } else { "GET" },
-        canonical_uri: &uri,
-        query: &[],
-        host: &endpoint.host_header(),
-        region: &shared.region,
-        access_key: &shared.access_key,
-        secret_key: &shared.secret_key,
-        headers: &refs,
-        now: std::time::SystemTime::now(),
-        payload_hash: None,
-    })?;
+    let url = format!("{}{uri}", endpoint.origin);
+    let put_headers = [
+        ("user-agent", "s3wrk"),
+        (wire::NIXL_AGENT_HEADER, agent_name),
+        (wire::NIXL_METADATA_HEADER, metadata_b64),
+        (wire::NIXL_BUFFER_HEADER, buffer),
+        ("content-length", "0"),
+    ];
+    let refs: &[(&str, &str)] = if shared.put {
+        &put_headers
+    } else {
+        &put_headers[..4]
+    };
+    let signed = signer
+        .sign(
+            if shared.put { "PUT" } else { "GET" },
+            &uri,
+            &[],
+            &endpoint.host_header,
+            refs,
+            std::time::SystemTime::now(),
+            None,
+        )
+        .map_err(|err| (err, Instant::now()))?;
 
     let method = if shared.put {
         reqwest::Method::PUT
@@ -502,68 +564,94 @@ async fn execute_rdma(
         reqwest::Method::GET
     };
     let mut builder = shared.client.request(method, &url);
-    for (name, value) in &owned {
-        builder = builder.header(name, value);
+    for (name, value) in refs {
+        builder = builder.header(*name, *value);
     }
     builder = builder
         .header("x-amz-date", &signed.amz_date)
-        .header("x-amz-content-sha256", signed.payload_hash)
+        .header("x-amz-content-sha256", &signed.payload_hash)
         .header("authorization", &signed.authorization);
     if shared.put {
         builder = builder.body("");
     }
+    let request = builder
+        .build()
+        .map_err(|err| (err.to_string(), Instant::now()))?;
+    let started = Instant::now();
     let response = shared
         .client
-        .execute(builder.build().map_err(|err| err.to_string())?)
+        .execute(request)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| (err.to_string(), Instant::now()))?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(|err| err.to_string())?;
-    Ok(wire::classify(
-        status,
-        &headers,
-        body.len() as u64,
-        200,
-        shared.object_size,
+    let mut body_len = 0u64;
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| (err.to_string(), Instant::now()))?
+    {
+        body_len += chunk.len() as u64;
+    }
+    let completed = Instant::now();
+    let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
+    Ok((
+        wire::classify(status, &headers, body_len, 200, shared.object_size),
+        elapsed_ns,
+        completed,
     ))
 }
 
-async fn execute_http(shared: &Shared, endpoint: &Endpoint, key: &str) -> Result<Outcome, String> {
+async fn execute_http(
+    shared: &Shared,
+    signer: &mut Signer,
+    endpoint: &EndpointTarget,
+    key: &str,
+) -> Result<(Outcome, u64, Instant), (String, Instant)> {
     let body = match &shared.mode {
         Mode::Http { payload } if shared.put => {
             if payload.len() as u64 != shared.object_size {
-                return Err("internal: HTTP payload length does not match the object size".into());
+                return Err((
+                    "internal: HTTP payload length does not match the object size".into(),
+                    Instant::now(),
+                ));
             }
             // Refcount bump. Every PUT sends the same pre-allocated buffer.
             Some(payload.clone())
         }
         Mode::Http { .. } => None,
         Mode::Rdma { .. } => {
-            return Err("internal: HTTP request while transport is rdma".into());
+            return Err((
+                "internal: HTTP request while transport is rdma".into(),
+                Instant::now(),
+            ));
         }
     };
     let uri = sigv4::object_uri(&shared.bucket, key);
-    let url = format!("{}{uri}", endpoint.origin());
-    let owned = http_request_headers(shared.put, shared.object_size);
-    let refs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
+    let url = format!("{}{uri}", endpoint.origin);
+    let put_headers = [
+        ("user-agent", "s3wrk"),
+        ("content-length", shared.object_size_str.as_str()),
+    ];
+    let refs: &[(&str, &str)] = if shared.put {
+        &put_headers
+    } else {
+        &put_headers[..1]
+    };
     // UNSIGNED-PAYLOAD matches the RDMA data path, so HTTP mode does not
     // hash the object on every request.
-    let signed = sigv4::sign(&SignInput {
-        method: if shared.put { "PUT" } else { "GET" },
-        canonical_uri: &uri,
-        query: &[],
-        host: &endpoint.host_header(),
-        region: &shared.region,
-        access_key: &shared.access_key,
-        secret_key: &shared.secret_key,
-        headers: &refs,
-        now: std::time::SystemTime::now(),
-        payload_hash: None,
-    })?;
+    let signed = signer
+        .sign(
+            if shared.put { "PUT" } else { "GET" },
+            &uri,
+            &[],
+            &endpoint.host_header,
+            refs,
+            std::time::SystemTime::now(),
+            None,
+        )
+        .map_err(|err| (err, Instant::now()))?;
 
     let method = if shared.put {
         reqwest::Method::PUT
@@ -571,33 +659,47 @@ async fn execute_http(shared: &Shared, endpoint: &Endpoint, key: &str) -> Result
         reqwest::Method::GET
     };
     let mut builder = shared.client.request(method, &url);
-    for (name, value) in &owned {
-        builder = builder.header(name, value);
+    for (name, value) in refs {
+        builder = builder.header(*name, *value);
     }
     builder = builder
         .header("x-amz-date", &signed.amz_date)
-        .header("x-amz-content-sha256", signed.payload_hash)
+        .header("x-amz-content-sha256", &signed.payload_hash)
         .header("authorization", &signed.authorization);
     if let Some(body) = body {
         builder = builder.body(body);
     }
-    let response = shared
+    let request = builder
+        .build()
+        .map_err(|err| (err.to_string(), Instant::now()))?;
+    let started = Instant::now();
+    let mut response = shared
         .client
-        .execute(builder.build().map_err(|err| err.to_string())?)
+        .execute(request)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| (err.to_string(), Instant::now()))?;
     let status = response.status().as_u16();
-    // Drain the body so the transfer is end-to-end and the length is real.
-    let bytes = response.bytes().await.map_err(|err| err.to_string())?;
-    Ok(wire::classify_http(
-        status,
-        bytes.len() as u64,
-        shared.put,
-        shared.object_size,
+    // Stream-drain the body chunk by chunk so the transfer is end-to-end and
+    // the length is real without allocating a full 64 MiB buffer per GET.
+    let mut body_len = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| (err.to_string(), Instant::now()))?
+    {
+        body_len += chunk.len() as u64;
+    }
+    let completed = Instant::now();
+    let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
+    Ok((
+        wire::classify_http(status, body_len, shared.put, shared.object_size),
+        elapsed_ns,
+        completed,
     ))
 }
 
 /// Headers on an RDMA data request. The body stays empty; NIXL moves the bytes.
+#[cfg(test)]
 fn rdma_request_headers(
     agent_name: &str,
     metadata_b64: &str,
@@ -620,6 +722,7 @@ fn rdma_request_headers(
 }
 
 /// Headers on an HTTP data request. No NIXL metadata. PUT names the real length.
+#[cfg(test)]
 fn http_request_headers(put: bool, object_size: u64) -> Vec<(String, String)> {
     let mut owned = vec![("user-agent".to_string(), "s3wrk".to_string())];
     if put {
@@ -629,57 +732,69 @@ fn http_request_headers(put: bool, object_size: u64) -> Vec<(String, String)> {
 }
 
 struct Shared {
-    endpoints: Vec<Endpoint>,
+    endpoints: Vec<EndpointTarget>,
     access_key: String,
     secret_key: String,
     region: String,
     bucket: String,
     prefix: String,
     object_size: u64,
+    object_size_str: String,
     client: reqwest::Client,
     mode: Mode,
     put: bool,
     limit: Option<u64>,
     keys: ReadSet,
+    measure_start: Instant,
     deadline: Option<Instant>,
     issued: AtomicU64,
+    measured_issued: AtomicU64,
     successful: AtomicU64,
     failed: AtomicU64,
     missing_reply: AtomicU64,
     missing_reply_2xx: AtomicU64,
     rdma_receipts: AtomicU64,
-    latencies_ns: Mutex<Vec<u64>>,
     errors: Mutex<Vec<String>>,
 }
 
 impl Shared {
+    fn in_measurement_window(&self, completed_at: Instant) -> bool {
+        if completed_at < self.measure_start {
+            return false;
+        }
+        if let Some(deadline) = self.deadline {
+            if completed_at > deadline {
+                return false;
+            }
+        }
+        true
+    }
+
     fn next_index(&self) -> Option<u64> {
         if !self.keys.has_keys() {
             return None;
         }
+        let now = Instant::now();
         if let Some(deadline) = self.deadline {
-            if Instant::now() >= deadline {
+            if now >= deadline {
                 return None;
             }
         }
-        let index = self.issued.fetch_add(1, Ordering::Relaxed);
         if let Some(limit) = self.limit {
-            if index >= limit {
-                return None;
+            if now >= self.measure_start {
+                let measured = self.measured_issued.fetch_add(1, Ordering::Relaxed);
+                if measured >= limit {
+                    return None;
+                }
             }
         }
-        Some(index)
+        Some(self.issued.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn record(&self, outcome: Outcome, latency_ns: u64, origin: &str, key: &str) {
+    fn record(&self, outcome: Outcome, origin: &str, key: &str) {
         let mut tally = Tally::default();
         tally.account_outcome(&outcome);
-        if outcome.is_success() {
-            self.latencies_ns
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .push(latency_ns);
-        } else {
+        if !outcome.is_success() {
             self.push_error(format!(
                 "{} {origin} {key}: {}",
                 if self.put { "PUT" } else { "GET" },
@@ -736,6 +851,7 @@ fn outcome_message(outcome: &Outcome) -> String {
 
 fn http_client(invocation: &Invocation) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .tcp_nodelay(true)
         .pool_max_idle_per_host(invocation.concurrent.max(invocation.cleanup_concurrency))
@@ -1097,6 +1213,89 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn http_timed_put_with_warmup_succeeds_and_cleans_all_written_keys() {
+        let mock = Arc::new(Mock::new(64, 64));
+        let port = spawn(&mock).await;
+        let mut inv = http_inv(&[port], Op::Put, 64, 1, 2, false, false);
+        inv.objects = None;
+        inv.warmup = Some(Duration::from_millis(50));
+        inv.duration = Some(Duration::from_millis(120));
+        let code = timeout(run_http(inv)).await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        assert_no_nixl(&hits);
+        let puts = object_hits(&hits, "PUT");
+        assert!(!puts.is_empty(), "expected timed PUT requests");
+        // Every PUT (including warmup writes) must be cleaned up afterwards.
+        let mut put_keys: Vec<String> = puts
+            .iter()
+            .filter_map(|hit| hit.path.strip_prefix("/bench/").map(str::to_string))
+            .collect();
+        put_keys.sort();
+        put_keys.dedup();
+        assert_eq!(deleted_keys(&hits), put_keys);
+    }
+
+    #[tokio::test]
+    async fn http_get_streams_large_body_without_truncation() {
+        let size: usize = 256 * 1024; // 256 KiB spans multiple TCP/HTTP chunks
+        let mock = Arc::new(Mock::new(size, size));
+        let port = spawn(&mock).await;
+        let code = timeout(run_http(http_inv(
+            &[port],
+            Op::Get,
+            size as u64,
+            4,
+            2,
+            false,
+            true,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(object_hits(&mock.hits(), "GET").len(), 4);
+    }
+
+    #[test]
+    fn measurement_window_excludes_warmup_and_post_deadline() {
+        let base = Instant::now();
+        let measure_start = base + Duration::from_millis(100);
+        let deadline = measure_start + Duration::from_millis(500);
+        let client = reqwest::Client::new();
+        let shared = Shared {
+            endpoints: Vec::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            region: "us-east-1".into(),
+            bucket: "bench".into(),
+            prefix: "s3wrk".into(),
+            object_size: 64,
+            object_size_str: "64".into(),
+            client,
+            mode: Mode::Http {
+                payload: Bytes::new(),
+            },
+            put: false,
+            limit: None,
+            keys: ReadSet::Sequential,
+            measure_start,
+            deadline: Some(deadline),
+            issued: AtomicU64::new(0),
+            measured_issued: AtomicU64::new(0),
+            successful: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            missing_reply: AtomicU64::new(0),
+            missing_reply_2xx: AtomicU64::new(0),
+            rdma_receipts: AtomicU64::new(0),
+            errors: Mutex::new(Vec::new()),
+        };
+        assert!(!shared.in_measurement_window(base + Duration::from_millis(99)));
+        assert!(shared.in_measurement_window(measure_start));
+        assert!(shared.in_measurement_window(measure_start + Duration::from_millis(250)));
+        assert!(shared.in_measurement_window(deadline));
+        assert!(!shared.in_measurement_window(deadline + Duration::from_millis(1)));
+    }
+
     fn http_inv(
         ports: &[u16],
         op: Op,
@@ -1124,6 +1323,7 @@ mod tests {
             window: crate::size::window_bytes(size),
             concurrent,
             duration: None,
+            warmup: None,
             objects: Some(objects),
             region: "us-east-1".into(),
             insecure: false,
@@ -1133,6 +1333,8 @@ mod tests {
             noclear,
             cleanup_concurrency: 4,
             transport: Transport::Http,
+            nixl_workers: 1,
+            pthr_delay_us: 0,
         }
     }
 
