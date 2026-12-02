@@ -7,15 +7,38 @@
 
 use std::fmt;
 
+/// Configuration for the NIXL/UCX agent on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NixlConfig {
+    /// Number of UCX workers created by the NIXL agent.
+    pub num_workers: usize,
+    /// Progress thread poll delay in microseconds (0 = lowest latency).
+    pub pthr_delay_us: u32,
+}
+
+impl Default for NixlConfig {
+    fn default() -> Self {
+        Self {
+            num_workers: 1,
+            pthr_delay_us: 0,
+        }
+    }
+}
+
 /// One worker's reusable window inside the registered slab.
 pub struct Window {
     addr: u64,
     ptr: *mut u8,
     cap: usize,
+    // Keep the registered slab and NIXL registration alive for as long as any
+    // Window exists, even if `Engine` is dropped early.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    _keep: std::sync::Arc<native::Keep>,
 }
 
 // Each window is moved to exactly one worker and is not shared.
-// The slab allocation outlives the workers; see `Engine`.
+// The slab allocation is reference-counted via `_keep` so it always outlives
+// every `Window`.
 unsafe impl Send for Window {}
 
 impl Window {
@@ -47,7 +70,7 @@ pub struct Engine {
     metadata_b64: String,
     windows: Vec<Window>,
     #[cfg(all(feature = "nixl", target_os = "linux"))]
-    _keep: native::Keep,
+    _keep: std::sync::Arc<native::Keep>,
 }
 
 impl Engine {
@@ -104,27 +127,30 @@ pub fn paint_payload(buf: &mut [u8]) {
     }
 }
 
-pub fn open(concurrency: usize, window: u64) -> Result<Engine, OpenError> {
+pub fn open(concurrency: usize, window: u64, config: NixlConfig) -> Result<Engine, OpenError> {
     #[cfg(all(feature = "nixl", target_os = "linux"))]
     {
-        native::open(concurrency, window)
+        native::open(concurrency, window, config)
     }
     #[cfg(not(all(feature = "nixl", target_os = "linux")))]
     {
-        let _ = (concurrency, window);
+        let _ = (concurrency, window, config);
         Err(OpenError::Stub)
     }
 }
 
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 mod native {
-    use super::{Engine, OpenError, Window};
+    use super::{Engine, NixlConfig, OpenError, Window};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use nixl_sys::{
         Agent, AgentConfig, Backend, MemType, MemoryRegion, NixlDescriptor, OptArgs, Params,
         RegistrationHandle, ThreadSync,
     };
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::alloc::{alloc, dealloc, Layout};
+    use std::sync::Arc;
+
+    const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
     pub struct Keep {
         // Dropped first, while the agent and the slab are still alive.
@@ -133,6 +159,11 @@ mod native {
         _agent: Agent,
         slab: Slab,
     }
+
+    // `Keep` is only shared via `Arc` to guarantee drop ordering (registration
+    // before slab deallocation); no fields are accessed concurrently through `&Keep`.
+    unsafe impl Send for Keep {}
+    unsafe impl Sync for Keep {}
 
     impl Drop for Keep {
         fn drop(&mut self) {
@@ -191,7 +222,7 @@ mod native {
         }
     }
 
-    pub fn open(concurrency: usize, window: u64) -> Result<Engine, OpenError> {
+    pub fn open(concurrency: usize, window: u64, config: NixlConfig) -> Result<Engine, OpenError> {
         if nixl_sys::is_stub() {
             return Err(OpenError::Stub);
         }
@@ -200,13 +231,16 @@ mod native {
                 "concurrency and window size must be positive".into(),
             ));
         }
+        if config.num_workers == 0 {
+            return Err(OpenError::Init("nixl_workers must be positive".into()));
+        }
         let window =
             usize::try_from(window).map_err(|_| OpenError::Init("window too large".into()))?;
         let total = concurrency
             .checked_mul(window)
             .ok_or_else(|| OpenError::Init("registered slab overflows".into()))?;
 
-        let agent = create_agent().map_err(|err| OpenError::Init(err.to_string()))?;
+        let agent = create_agent(config).map_err(|err| OpenError::Init(err.to_string()))?;
         let params = Params::from(std::iter::empty::<(&str, &str)>())
             .map_err(|err| OpenError::Init(format!("UCX params: {err}")))?;
         let backend = agent
@@ -216,15 +250,35 @@ mod native {
         opt.add_backend(&backend)
             .map_err(|err| OpenError::Init(format!("opt args backend: {err}")))?;
 
-        let layout = Layout::from_size_align(total, 4096)
+        // Align to 2 MiB when large enough so Transparent Huge Pages can back
+        // the registered MR and reduce NIC MTT/TLB cache misses.
+        let align = if total >= HUGE_PAGE_SIZE {
+            HUGE_PAGE_SIZE
+        } else {
+            4096
+        };
+        let layout = Layout::from_size_align(total, align)
             .map_err(|err| OpenError::Init(format!("slab layout: {err}")))?;
-        let ptr = unsafe { alloc_zeroed(layout) };
+        // Avoid redundant zero-fill: every window is painted before registration.
+        let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             return Err(OpenError::Init(format!(
                 "could not allocate {total} bytes of host memory"
             )));
         }
+        if total >= HUGE_PAGE_SIZE {
+            // Best-effort THP hint; ignore failure when THP is disabled.
+            unsafe {
+                let _ = libc::madvise(ptr as *mut libc::c_void, total, libc::MADV_HUGEPAGE);
+            }
+        }
         let slab = Slab { ptr, layout };
+        for index in 0..concurrency {
+            let offset = index * window;
+            let win_ptr = unsafe { ptr.add(offset) };
+            let slice = unsafe { std::slice::from_raw_parts_mut(win_ptr, window) };
+            super::paint_payload(slice);
+        }
         let region = Region { ptr, len: total };
         let registration = agent
             .register_memory(&region, Some(&opt))
@@ -236,45 +290,45 @@ mod native {
             return Err(OpenError::Init("NIXL agent metadata is empty".into()));
         }
 
+        let agent_name = agent.name();
+        let keep = Arc::new(Keep {
+            _registration: registration,
+            _backend: backend,
+            _agent: agent,
+            slab,
+        });
         let mut windows = Vec::with_capacity(concurrency);
         for index in 0..concurrency {
             let offset = index * window;
             let win_ptr = unsafe { ptr.add(offset) };
-            let slice = unsafe { std::slice::from_raw_parts_mut(win_ptr, window) };
-            super::paint_payload(slice);
             windows.push(Window {
                 addr: win_ptr as u64,
                 ptr: win_ptr,
                 cap: window,
+                _keep: Arc::clone(&keep),
             });
         }
 
-        let agent_name = agent.name();
         Ok(Engine {
             agent_name,
             metadata_b64: STANDARD.encode(metadata),
             windows,
-            _keep: Keep {
-                _registration: registration,
-                _backend: backend,
-                _agent: agent,
-                slab,
-            },
+            _keep: keep,
         })
     }
 
-    fn create_agent() -> Result<Agent, nixl_sys::NixlError> {
+    fn create_agent(nixl: NixlConfig) -> Result<Agent, nixl_sys::NixlError> {
         // The server finishes the UCX handshake only while this process
         // progresses its worker. Agent::new enables that thread; the
-        // configured path has to ask for it. A non-zero poll delay keeps the
-        // thread from spinning on the worker lock.
+        // configured path has to ask for it.
         let name = agent_name();
+        let num_workers = u32::try_from(nixl.num_workers).unwrap_or(u32::MAX);
         let mut config = AgentConfig {
             enable_prog_thread: true,
             enable_listen_thread: false,
             thread_sync: ThreadSync::Rw,
-            num_workers: 1,
-            pthr_delay_us: 1_000,
+            num_workers,
+            pthr_delay_us: nixl.pthr_delay_us,
             ..AgentConfig::default()
         };
         match Agent::new_configured(&name, &config) {
@@ -308,7 +362,7 @@ mod tests {
             // or a stub. Do not require hardware in the default test run.
             return;
         }
-        let err = match open(2, 1024 * 1024) {
+        let err = match open(2, 1024 * 1024, NixlConfig::default()) {
             Err(err) => err,
             Ok(_) => panic!("stub build returned an engine"),
         };
@@ -326,5 +380,12 @@ mod tests {
         assert_eq!(first, second);
         assert_ne!(first, vec![0u8; 24]);
         assert_eq!(&first[..8], &second[..8]);
+    }
+
+    #[test]
+    fn nixl_config_defaults_to_low_latency_single_worker() {
+        let cfg = NixlConfig::default();
+        assert_eq!(cfg.num_workers, 1);
+        assert_eq!(cfg.pthr_delay_us, 0);
     }
 }

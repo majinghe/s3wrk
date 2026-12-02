@@ -99,6 +99,8 @@ pub struct Invocation {
     /// Wall-clock limit. Absent on get means stop after `objects` reads.
     /// A put with neither this nor an explicit `--objects` is one minute.
     pub duration: Option<Duration>,
+    /// Unmeasured warmup period before the timed or counted benchmark begins.
+    pub warmup: Option<Duration>,
     /// Working-set size for prepare and get. For put, the operation cap
     /// only when `--objects` was passed; absent means a timed put is not capped.
     pub objects: Option<u64>,
@@ -114,6 +116,10 @@ pub struct Invocation {
     pub cleanup_concurrency: usize,
     /// `rdma` (default) or `http`. RDMA never falls back to an HTTP body.
     pub transport: Transport,
+    /// Number of UCX workers for the NIXL agent (`--transport rdma`).
+    pub nixl_workers: usize,
+    /// NIXL progress thread poll delay in microseconds (`--transport rdma`).
+    pub pthr_delay_us: u32,
 }
 
 impl Invocation {
@@ -216,6 +222,9 @@ struct Common {
     /// Measured run length, for example 60s, 5m, or 1h.
     #[arg(long)]
     duration: Option<String>,
+    /// Unmeasured warmup duration before metrics are recorded (for example 5s).
+    #[arg(long)]
+    warmup: Option<String>,
     /// Object count. For prepare and get, the working set (default 3000).
     /// For put, an operation cap only when this flag is given. A timed put
     /// is not limited to 3000.
@@ -242,6 +251,12 @@ struct Common {
     /// The benchmark summary is printed before this work starts.
     #[arg(long, default_value_t = DEFAULT_CLEANUP_CONCURRENCY)]
     cleanup_concurrency: usize,
+    /// Number of UCX workers for the NIXL agent (RDMA only).
+    #[arg(long = "nixl-workers", default_value_t = 1)]
+    nixl_workers: usize,
+    /// NIXL progress thread poll delay in microseconds (RDMA only; 0 = lowest latency).
+    #[arg(long = "pthr-delay-us", default_value_t = 0)]
+    pthr_delay_us: u32,
 }
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
@@ -273,7 +288,24 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         return Err("--prefix must not be empty".into());
     }
     let duration = match common.duration.as_deref() {
-        Some(text) => Some(size::parse_duration(text)?),
+        Some(text) => {
+            let parsed = size::parse_duration(text)?;
+            if parsed.is_zero() {
+                return Err("--duration must be positive".into());
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let warmup = match common.warmup.as_deref() {
+        Some(text) => {
+            let parsed = size::parse_duration(text)?;
+            if parsed.is_zero() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
         None => None,
     };
     if let Some(0) = common.objects {
@@ -282,8 +314,14 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
     if common.cleanup_concurrency == 0 || common.cleanup_concurrency > 512 {
         return Err("--cleanup-concurrency must be from 1 to 512".into());
     }
+    if common.nixl_workers == 0 {
+        return Err("--nixl-workers must be at least 1".into());
+    }
     if op == Op::Prepare && duration.is_some() {
         return Err("prepare is not timed; omit --duration".into());
+    }
+    if op == Op::Prepare && warmup.is_some() {
+        return Err("prepare is not timed; omit --warmup".into());
     }
     // A put with neither bound would run until killed. Default to one minute,
     // matching a short warp invocation. An explicit --objects run stays counted.
@@ -306,6 +344,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         window: size::window_bytes(object_size),
         concurrent: common.concurrent,
         duration,
+        warmup,
         objects,
         region: common.region,
         insecure: common.insecure,
@@ -315,6 +354,8 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         noclear: common.noclear,
         cleanup_concurrency: common.cleanup_concurrency,
         transport,
+        nixl_workers: common.nixl_workers,
+        pthr_delay_us: common.pthr_delay_us,
     })
 }
 
@@ -978,5 +1019,61 @@ mod tests {
         bad.extend(host_args());
         let err = from_args(bad).unwrap_err();
         assert!(err.contains("rdma") && err.contains("http"), "{err}");
+    }
+
+    #[test]
+    fn warmup_nixl_tuning_and_zero_duration_validation() {
+        let mut defaults = vec!["s3wrk", "put"];
+        defaults.extend(host_args());
+        defaults.extend(["--objects", "1"]);
+        let inv = parse(&defaults);
+        assert_eq!(inv.warmup, None);
+        assert_eq!(inv.nixl_workers, 1);
+        assert_eq!(inv.pthr_delay_us, 0);
+
+        let mut custom = vec!["s3wrk", "put"];
+        custom.extend(host_args());
+        custom.extend([
+            "--duration",
+            "30s",
+            "--warmup",
+            "5s",
+            "--nixl-workers",
+            "4",
+            "--pthr-delay-us",
+            "50",
+        ]);
+        let inv = parse(&custom);
+        assert_eq!(inv.duration, Some(Duration::from_secs(30)));
+        assert_eq!(inv.warmup, Some(Duration::from_secs(5)));
+        assert_eq!(inv.nixl_workers, 4);
+        assert_eq!(inv.pthr_delay_us, 50);
+
+        // --warmup 0s is accepted as a no-op (None).
+        let mut zero_warmup = vec!["s3wrk", "put"];
+        zero_warmup.extend(host_args());
+        zero_warmup.extend(["--objects", "1", "--warmup", "0s"]);
+        assert_eq!(parse(&zero_warmup).warmup, None);
+
+        // --duration 0s must be rejected.
+        let mut zero_duration = vec!["s3wrk", "put"];
+        zero_duration.extend(host_args());
+        zero_duration.extend(["--duration", "0s"]);
+        let err = from_args(zero_duration).unwrap_err();
+        assert!(err.contains("--duration"), "{err}");
+
+        // --nixl-workers 0 must be rejected.
+        let mut zero_workers = vec!["s3wrk", "put"];
+        zero_workers.extend(host_args());
+        zero_workers.extend(["--objects", "1", "--nixl-workers", "0"]);
+        let err = from_args(zero_workers).unwrap_err();
+        assert!(err.contains("--nixl-workers"), "{err}");
+
+        // prepare rejects --warmup.
+        let mut prep_warmup = vec!["s3wrk", "prepare"];
+        prep_warmup.extend(host_args());
+        prep_warmup.extend(["--warmup", "5s"]);
+        let err = from_args(prep_warmup).unwrap_err();
+        assert!(err.contains("--warmup"), "{err}");
     }
 }

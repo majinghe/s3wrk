@@ -43,13 +43,13 @@ impl Tally {
 
 /// Exit status of a run that finished (init already succeeded).
 ///
-/// RDMA exits 2 when nothing carried an RDMA receipt, or any 2xx omitted
-/// `x-amz-rdma-reply`. HTTP does not use that rule: it exits 2 only when no
-/// transfer succeeded.
+/// RDMA exits 2 when no operation succeeded, nothing carried an RDMA receipt,
+/// or any 2xx omitted `x-amz-rdma-reply`. HTTP does not use the receipt rule:
+/// it exits 2 only when no transfer succeeded.
 pub fn finish_code(transport: Transport, tally: &Tally) -> i32 {
     match transport {
         Transport::Rdma => {
-            if tally.rdma_receipts == 0 || tally.missing_reply_2xx > 0 {
+            if tally.successful == 0 || tally.rdma_receipts == 0 || tally.missing_reply_2xx > 0 {
                 2
             } else {
                 0
@@ -262,6 +262,14 @@ mod tests {
             reason: "transfer".into(),
         });
         assert_eq!(receipt_but_rejected.rdma_receipts, 1);
+        assert_eq!(receipt_but_rejected.successful, 0);
+        // Zero successful operations must not exit 0 even if error responses
+        // carried an RDMA receipt header.
+        assert_eq!(finish_code(Transport::Rdma, &receipt_but_rejected), 2);
+
+        // Once at least one operation succeeded (with a receipt and no 2xx
+        // missing-reply), partial failures still exit 0.
+        receipt_but_rejected.account_outcome(&Outcome::Success { bytes: 4 });
         assert_eq!(finish_code(Transport::Rdma, &receipt_but_rejected), 0);
     }
 

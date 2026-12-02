@@ -38,50 +38,149 @@ pub struct Signature {
     pub canonical_request: String,
 }
 
+/// Reusable SigV4 signer for hot-path workers.
+///
+/// Caches the formatted UTC timestamp within the same second and caches the
+/// derived signing key (`HMAC^4`) across the entire UTC day, eliminating
+/// per-request key derivation on high-IOPS workloads.
+pub struct Signer {
+    access_key: String,
+    secret_key: String,
+    region: String,
+    cached_sec: Option<u64>,
+    amz_date: String,
+    date_stamp: String,
+    scope: String,
+    signing_key: [u8; 32],
+}
+
+impl Signer {
+    pub fn new(access_key: &str, secret_key: &str, region: &str) -> Self {
+        Self {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            region: region.to_string(),
+            cached_sec: None,
+            amz_date: String::new(),
+            date_stamp: String::new(),
+            scope: String::new(),
+            signing_key: [0u8; 32],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        &mut self,
+        method: &str,
+        canonical_uri: &str,
+        query: &[(&str, &str)],
+        host: &str,
+        headers: &[(&str, &str)],
+        now: SystemTime,
+        payload_hash: Option<&str>,
+    ) -> Result<Signature, String> {
+        let secs = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock is before the Unix epoch".to_string())?
+            .as_secs();
+        if self.cached_sec != Some(secs) {
+            let (year, month, day, hour, minute, second) = civil_utc(secs);
+            let new_date = format!("{year:04}{month:02}{day:02}");
+            if new_date != self.date_stamp {
+                self.signing_key = derive_key(&self.secret_key, &new_date, &self.region);
+                self.scope = format!("{new_date}/{}/s3/aws4_request", self.region);
+                self.date_stamp = new_date;
+            }
+            self.amz_date = format!("{}T{hour:02}{minute:02}{second:02}Z", self.date_stamp);
+            self.cached_sec = Some(secs);
+        }
+        sign_with_key(
+            method,
+            canonical_uri,
+            query,
+            host,
+            &self.access_key,
+            &self.amz_date,
+            &self.scope,
+            &self.signing_key,
+            headers,
+            payload_hash,
+        )
+    }
+}
+
 pub fn sign(input: &SignInput<'_>) -> Result<Signature, String> {
     let (amz_date, date_stamp) = amz_timestamps(input.now)?;
-    let payload_hash = input.payload_hash.unwrap_or(PAYLOAD_HASH);
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    headers.insert("host".to_string(), input.host.to_string());
-    headers.insert("x-amz-content-sha256".to_string(), payload_hash.to_string());
-    headers.insert("x-amz-date".to_string(), amz_date.clone());
-    for (name, value) in input.headers {
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", input.region);
+    let signing_key = derive_key(input.secret_key, &date_stamp, input.region);
+    sign_with_key(
+        input.method,
+        input.canonical_uri,
+        input.query,
+        input.host,
+        input.access_key,
+        &amz_date,
+        &scope,
+        &signing_key,
+        input.headers,
+        input.payload_hash,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_with_key(
+    method: &str,
+    canonical_uri: &str,
+    query: &[(&str, &str)],
+    host: &str,
+    access_key: &str,
+    amz_date: &str,
+    scope: &str,
+    signing_key: &[u8; 32],
+    extra_headers: &[(&str, &str)],
+    payload_hash: Option<&str>,
+) -> Result<Signature, String> {
+    let payload_hash = payload_hash.unwrap_or(PAYLOAD_HASH);
+    let mut headers: BTreeMap<String, &str> = BTreeMap::new();
+    headers.insert("host".to_string(), host);
+    headers.insert("x-amz-content-sha256".to_string(), payload_hash);
+    headers.insert("x-amz-date".to_string(), amz_date);
+    for (name, value) in extra_headers {
         let name = name.to_ascii_lowercase();
         if name.is_empty() || value.contains('\n') || value.contains('\r') {
             return Err(format!("header {name:?} cannot be signed"));
         }
-        headers.insert(name, value.trim().to_string());
+        headers.insert(name, value.trim());
     }
 
-    let signed_headers = headers.keys().cloned().collect::<Vec<_>>().join(";");
-    let mut canonical_headers = String::new();
-    for (name, value) in &headers {
+    let mut signed_headers = String::with_capacity(headers.len() * 16);
+    let mut canonical_headers = String::with_capacity(headers.len() * 32);
+    for (idx, (name, value)) in headers.iter().enumerate() {
+        if idx > 0 {
+            signed_headers.push(';');
+        }
+        signed_headers.push_str(name);
         canonical_headers.push_str(name);
         canonical_headers.push(':');
         canonical_headers.push_str(value);
         canonical_headers.push('\n');
     }
 
-    let query = canonical_query(input.query);
+    let query = canonical_query(query);
     let canonical_request = format!(
-        "{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        method = input.method,
-        uri = input.canonical_uri,
+        "{method}\n{canonical_uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
-    let scope = format!("{date_stamp}/{}/s3/aws4_request", input.region);
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         hex_encode(&sha256(canonical_request.as_bytes()))
     );
-    let signing_key = derive_key(input.secret_key, &date_stamp, input.region);
-    let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let signature = hex_encode(&hmac_sha256(signing_key, string_to_sign.as_bytes()));
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        input.access_key
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
     Ok(Signature {
         authorization,
-        amz_date,
+        amz_date: amz_date.to_string(),
         payload_hash: payload_hash.to_string(),
         canonical_request,
     })
@@ -325,5 +424,47 @@ mod tests {
         assert!(signed
             .authorization
             .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+    }
+
+    #[test]
+    fn cached_signer_matches_oneshot_across_seconds_and_days() {
+        let mut signer = Signer::new("rustfsadmin", "rustfsadmin", "us-east-1");
+        let headers = [
+            ("user-agent", "s3wrk"),
+            ("x-rustfs-nixl-agent", "s3wrk-test"),
+            ("x-rustfs-nixl-buffer", "dram:0:4096:1048576"),
+            ("x-rustfs-nixl-metadata", "AQID"),
+            ("content-length", "0"),
+        ];
+        // Same second (cache hit), next second (key cache hit), next UTC day (key refresh).
+        let timestamps = [
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(250),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_001),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 86_400),
+        ];
+        for (i, when) in timestamps.into_iter().enumerate() {
+            let uri = format!("/bucket/s3wrk/4096/{i:016}");
+            let cached = signer
+                .sign("PUT", &uri, &[], "10.0.0.1:9000", &headers, when, None)
+                .unwrap();
+            let oneshot = sign(&SignInput {
+                method: "PUT",
+                canonical_uri: &uri,
+                query: &[],
+                host: "10.0.0.1:9000",
+                region: "us-east-1",
+                access_key: "rustfsadmin",
+                secret_key: "rustfsadmin",
+                headers: &headers,
+                now: when,
+                payload_hash: None,
+            })
+            .unwrap();
+            assert_eq!(cached.authorization, oneshot.authorization);
+            assert_eq!(cached.amz_date, oneshot.amz_date);
+            assert_eq!(cached.payload_hash, oneshot.payload_hash);
+            assert_eq!(cached.canonical_request, oneshot.canonical_request);
+        }
     }
 }

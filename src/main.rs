@@ -23,7 +23,11 @@ fn run() -> Result<i32, String> {
 }
 
 fn run_rdma(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
-    let mut engine = s3wrk::engine::open(invocation.concurrent, invocation.window)
+    let nixl_config = s3wrk::engine::NixlConfig {
+        num_workers: invocation.nixl_workers,
+        pthr_delay_us: invocation.pthr_delay_us,
+    };
+    let mut engine = s3wrk::engine::open(invocation.concurrent, invocation.window, nixl_config)
         .map_err(|err| err.to_string())?;
     let parts = engine.runtime();
     let runtime = tokio_runtime()?;

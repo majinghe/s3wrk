@@ -30,8 +30,9 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 # (https://github.com/houseme/nixl). Optional: `cargo test` does not link it.
 # scripts/build.sh enables the feature and sets NIXL_NO_STUBS_FALLBACK=1.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b67e55aed092413d16fb41", optional = true }
 
 [features]
 default = []
-nixl = ["dep:nixl-sys"]
+nixl = ["dep:nixl-sys", "dep:libc"]
