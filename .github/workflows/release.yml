@@ -1,0 +1,200 @@
+# Release x86_64 Linux assets for a v* tag (v0.0.1 when Cargo.toml is 0.0.1).
+#
+# ubuntu-24.04 / x86_64-unknown-linux-gnu links glibc 2.39, which is the
+# libc on the Ubuntu 24.04 RDMA lab. The job is pinned to that image so a
+# newer ubuntu-latest cannot raise the glibc requirement. musl is the wrong
+# libc here: NIXL and UCX are glibc shared libraries, and the RDMA build has
+# to load them.
+#
+# The binary is the default feature set. GitHub-hosted runners do not provide
+# NIXL 1.5.2 or UCX, and the nixl feature links those from a local prefix
+# (/opt/nvidia/nvda_nixl and /opt/ucx). Release notes tell the lab to rebuild
+# with scripts/build.sh. workflow_dispatch re-runs this on an existing tag.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: x86_64 Linux (glibc)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require a v* tag that matches Cargo.toml
+        id: version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "::error::Publish from a v* tag. Push the tag, or re-run workflow_dispatch with that tag selected."
+            exit 1
+          fi
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          expected="v${crate_version}"
+          if [[ "${GITHUB_REF_NAME}" != "${expected}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${crate_version} (expected ${expected})."
+            exit 1
+          fi
+          echo "version=${crate_version}" >> "${GITHUB_OUTPUT}"
+          echo "Tag ${GITHUB_REF_NAME} matches crate ${crate_version}."
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Require the Ubuntu 24.04 glibc target
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [[ "${host}" != "x86_64-unknown-linux-gnu" ]]; then
+            echo "::error::Expected host x86_64-unknown-linux-gnu, got ${host}."
+            exit 1
+          fi
+
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils dpkg-dev zip
+          cargo install cargo-deb --version 3.8.0 --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Confirm the default build refuses RDMA
+        run: |
+          set -euo pipefail
+          ./target/release/s3wrk --version
+          set +e
+          out="$(./target/release/s3wrk put --host 127.0.0.1:9 --access-key test --secret-key test --obj.size 1MiB --objects 1 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${out}"
+          if [[ "${status}" != "1" ]] || [[ "${out}" != *"NIXL is not linked"* ]]; then
+            echo "::error::Release binary must be the default build, which refuses RDMA before opening a socket."
+            exit 1
+          fi
+
+      - name: Package zip and deb
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="s3wrk-${VERSION}-x86_64-linux"
+          mkdir -p "dist/${stage}"
+          install -m 0755 target/release/s3wrk "dist/${stage}/s3wrk"
+          install -m 0644 README.md "dist/${stage}/README.md"
+          install -m 0644 LICENSE "dist/${stage}/LICENSE"
+          (cd dist && zip -r "${stage}.zip" "${stage}")
+          cargo deb --no-build --locked --output "dist/s3wrk_${VERSION}_amd64.deb"
+          test -f "dist/s3wrk_${VERSION}_amd64.deb"
+
+      - name: Check packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb="dist/s3wrk_${VERSION}_amd64.deb"
+          zip="dist/s3wrk-${VERSION}-x86_64-linux.zip"
+          got="$(dpkg-deb -f "${deb}" Version)"
+          arch="$(dpkg-deb -f "${deb}" Architecture)"
+          if [[ "${got}" != "${VERSION}" || "${arch}" != "amd64" ]]; then
+            echo "::error::Expected ${VERSION} amd64, got version=${got} architecture=${arch}."
+            exit 1
+          fi
+          dpkg-deb --contents "${deb}" | tee /tmp/deb-contents.txt
+          grep -E 'usr/bin/s3wrk$' /tmp/deb-contents.txt >/dev/null
+          unzip -l "${zip}" | tee /tmp/zip-contents.txt
+          grep -F "s3wrk-${VERSION}-x86_64-linux/s3wrk" /tmp/zip-contents.txt >/dev/null
+          grep -F "s3wrk-${VERSION}-x86_64-linux/README.md" /tmp/zip-contents.txt >/dev/null
+          grep -F "s3wrk-${VERSION}-x86_64-linux/LICENSE" /tmp/zip-contents.txt >/dev/null
+          tmp="$(mktemp -d)"
+          dpkg-deb --fsys-tarfile "${deb}" | tar -x -C "${tmp}" ./usr/bin/s3wrk
+          python3 - "${tmp}/usr/bin/s3wrk" <<'PY'
+          import re, subprocess, sys
+          path = sys.argv[1]
+          out = subprocess.check_output(["objdump", "-T", path], text=True)
+          newest = (2, 0)
+          for line in out.splitlines():
+              match = re.search(r"GLIBC_([0-9]+)\.([0-9]+)", line)
+              if match:
+                  newest = max(newest, (int(match.group(1)), int(match.group(2))))
+          print(f"newest glibc symbol: GLIBC_{newest[0]}.{newest[1]}")
+          if newest > (2, 39):
+              sys.exit("binary needs a glibc newer than Ubuntu 24.04 (2.39)")
+          PY
+
+      - name: SHA256 checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum \
+              "s3wrk-${VERSION}-x86_64-linux.zip" \
+              "s3wrk_${VERSION}_amd64.deb" \
+              > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          Path("dist/RELEASE_NOTES.md").write_text(f"""s3wrk {version} for Ubuntu 24.04 on x86_64.
+
+          Built on `ubuntu-24.04` for `x86_64-unknown-linux-gnu` (glibc 2.39). The zip contains `s3wrk`, `README.md`, and `LICENSE` under `s3wrk-{version}-x86_64-linux/`. The `.deb` installs `/usr/bin/s3wrk`. `SHA256SUMS` covers both files.
+
+          This binary is the default build. It is compiled without the `nixl` feature, so it does not link NIXL or UCX.
+
+          - `--transport http` runs the HTTP S3 benchmark. No RDMA NIC is required.
+          - `--transport rdma` (the default) exits 1 before it opens a socket.
+
+          RDMA is built on a machine that already has NIXL 1.5.2 and UCX. GitHub-hosted runners do not ship those libraries, and the `nixl` feature links `libnixl.so` and the UCX plugin from a local prefix (`/opt/nvidia/nvda_nixl`, `/opt/ucx`). From a source checkout on that machine:
+
+          ```bash
+          export NIXL_PREFIX=/opt/nvidia/nvda_nixl
+          export NIXL_NO_STUBS_FALLBACK=1
+          export LD_LIBRARY_PATH="/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu:/opt/ucx/lib"
+          export NIXL_PLUGIN_DIR="/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu/plugins"
+          ./scripts/build.sh --release
+          ```
+
+          `scripts/build.sh` enables `--features nixl` and refuses to produce a stub when a header or `libnixl.so` is missing. The README in the zip has the full environment, including `LD_LIBRARY_PATH` when those variables are already set.
+
+          The binary is `x86_64-unknown-linux-gnu`, linked on Ubuntu 24.04 (glibc 2.39). NIXL and UCX on the lab are glibc shared libraries, so a RDMA rebuild uses that same libc. The job stays on `ubuntu-24.04` and fails if the binary needs a glibc newer than 2.39.
+          """)
+          PY
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: s3wrk ${{ steps.version.outputs.version }}
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/s3wrk-${{ steps.version.outputs.version }}-x86_64-linux.zip
+            dist/s3wrk_${{ steps.version.outputs.version }}_amd64.deb
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          overwrite_files: true

@@ -1,6 +1,6 @@
 [package]
 name = "s3wrk"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -37,3 +37,19 @@ nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b
 [features]
 default = []
 nixl = ["dep:nixl-sys", "dep:libc"]
+
+# Debian package built by .github/workflows/release.yml (`cargo deb`).
+# An empty revision omits the `-1` suffix so the file is s3wrk_<version>_amd64.deb.
+[package.metadata.deb]
+maintainer = "majinghe <42570491+majinghe@users.noreply.github.com>"
+copyright = "majinghe"
+revision = ""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+extended-description = "Benchmark client for RustFS. Release builds use the default feature set: --transport http runs against plain HTTP S3, and --transport rdma exits before opening a socket until the binary is rebuilt with scripts/build.sh against a local NIXL 1.5.2 and UCX install."
+assets = [
+    ["target/release/s3wrk", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/s3wrk/README.md", "644"],
+    ["LICENSE", "usr/share/doc/s3wrk/LICENSE", "644"],
+]
