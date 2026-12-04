@@ -314,7 +314,9 @@ pub fn interpret_quiet_delete(
     })
 }
 
-/// Index encoded into `{prefix}/{size}/{index:016}`, if this key is one of ours.
+/// Index encoded into `{base}{index:016}`, if this key is one of ours.
+/// `base` is [`object_prefix`], so a client id in that prefix keeps another
+/// instance's keys from parsing as this run's indexes.
 pub fn parse_index(base: &str, key: &str) -> Option<u64> {
     let rest = key.strip_prefix(base)?;
     if rest.len() != 16 || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -460,8 +462,13 @@ pub async fn clear_run(
         concurrency: invocation.cleanup_concurrency,
         bucket: invocation.bucket.clone(),
         prefix: invocation.prefix.clone(),
+        client_id: invocation.client_id.as_key_component().map(str::to_string),
         object_size: invocation.object_size,
-        base: object_prefix(&invocation.prefix, invocation.object_size),
+        base: object_prefix(
+            &invocation.prefix,
+            invocation.object_size,
+            invocation.client_id.as_key_component(),
+        ),
     }
     .run(created)
     .await
@@ -486,6 +493,8 @@ struct CleanupJob<T> {
     concurrency: usize,
     bucket: String,
     prefix: String,
+    /// `None` is the legacy `{prefix}/{size}/` layout.
+    client_id: Option<String>,
     object_size: u64,
     base: String,
 }
@@ -505,8 +514,18 @@ where
             let http = Arc::clone(&self.http);
             let base = self.base.clone();
             let prefix = self.prefix.clone();
+            let client_id = self.client_id.clone();
             let object_size = self.object_size;
-            async move { highest_index(http.as_ref(), &base, &prefix, object_size).await }
+            async move {
+                highest_index(
+                    http.as_ref(),
+                    &base,
+                    &prefix,
+                    client_id.as_deref(),
+                    object_size,
+                )
+                .await
+            }
         };
         let (probed, mut report) = if created_any {
             let delete_known = self.pipeline(
@@ -562,6 +581,7 @@ where
         let endpoints = self.endpoints;
         let concurrency = self.concurrency;
         let prefix = self.prefix.clone();
+        let client_id = self.client_id.clone();
         let object_size = self.object_size;
         async move {
             run_pipeline(
@@ -571,6 +591,7 @@ where
                 list_prefixes,
                 direct,
                 &prefix,
+                client_id.as_deref(),
                 object_size,
             )
             .await
@@ -634,6 +655,7 @@ where
             self.http.as_ref(),
             &self.base,
             &self.prefix,
+            self.client_id.as_deref(),
             self.object_size,
         )
         .await
@@ -700,6 +722,7 @@ where
             self.http.as_ref(),
             &self.base,
             &self.prefix,
+            self.client_id.as_deref(),
             self.object_size,
             upper,
         )
@@ -841,9 +864,10 @@ async fn highest_index(
     ops: &impl CleanupTransport,
     base: &str,
     prefix: &str,
+    client_id: Option<&str>,
     object_size: u64,
 ) -> Result<u64, IoError> {
-    let Some(mut lo) = next_index(ops, base, prefix, object_size, None).await? else {
+    let Some(mut lo) = next_index(ops, base, prefix, client_id, object_size, None).await? else {
         return Ok(0);
     };
     let mut hi = lo;
@@ -852,7 +876,7 @@ async fn highest_index(
         if jump <= hi {
             break;
         }
-        match next_index(ops, base, prefix, object_size, Some(jump)).await? {
+        match next_index(ops, base, prefix, client_id, object_size, Some(jump)).await? {
             Some(found) => {
                 lo = found;
                 hi = found;
@@ -867,7 +891,7 @@ async fn highest_index(
     // itself might. Bias toward the high half so the last key is not dropped.
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        match next_index(ops, base, prefix, object_size, Some(mid - 1)).await? {
+        match next_index(ops, base, prefix, client_id, object_size, Some(mid - 1)).await? {
             Some(found) => lo = found.max(lo),
             None => hi = mid - 1,
         }
@@ -879,10 +903,11 @@ async fn next_index(
     ops: &impl CleanupTransport,
     base: &str,
     prefix: &str,
+    client_id: Option<&str>,
     object_size: u64,
     after: Option<u64>,
 ) -> Result<Option<u64>, IoError> {
-    let start_after = after.map(|index| object_key(prefix, object_size, index));
+    let start_after = after.map(|index| object_key(prefix, object_size, client_id, index));
     let page = list_retry(ops, 0, base, None, start_after, 1).await?;
     let Some(key) = page.keys.into_iter().next() else {
         return Ok(None);
@@ -894,13 +919,14 @@ async fn stray_prefix(
     ops: &impl CleanupTransport,
     base: &str,
     prefix: &str,
+    client_id: Option<&str>,
     object_size: u64,
     upper: u64,
 ) -> Result<Option<String>, IoError> {
     let start_after = if upper == 0 {
         None
     } else {
-        Some(object_key(prefix, object_size, upper - 1))
+        Some(object_key(prefix, object_size, client_id, upper - 1))
     };
     let page = list_retry(ops, 0, base, None, start_after, 1).await?;
     if page.keys.is_empty() {
@@ -946,6 +972,7 @@ async fn list_retry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pipeline<T>(
     ops: Arc<T>,
     endpoints: usize,
@@ -953,6 +980,7 @@ async fn run_pipeline<T>(
     list_prefixes: Vec<String>,
     direct: DirectKeys,
     prefix: &str,
+    client_id: Option<&str>,
     object_size: u64,
 ) -> CleanupReport
 where
@@ -1003,13 +1031,14 @@ where
     {
         let tx = tx.clone();
         let prefix = prefix.to_string();
+        let client_id = client_id.map(str::to_string);
         let DirectKeys { indices, extra } = direct;
         producers.push(tokio::spawn(async move {
             for chunk in indices.chunks(DELETE_BATCH_MAX) {
                 let batch: Vec<String> = chunk
                     .iter()
                     .copied()
-                    .map(|index| object_key(&prefix, object_size, index))
+                    .map(|index| object_key(&prefix, object_size, client_id.as_deref(), index))
                     .collect();
                 if tx.send(batch).await.is_err() {
                     return;
@@ -1666,19 +1695,33 @@ mod tests {
         assert_eq!(shard_count(1000, 1000), 0);
         assert_eq!(shard_count(0, 130_653_000), 130_653);
 
-        let base = object_prefix("s3wrk", 4096);
+        let base = object_prefix("s3wrk", 4096, None);
         let shards = list_shard_prefixes(&base, 0, 2500);
         assert_eq!(shards.len(), shard_count(0, 2500) as usize);
         for index in 0..2500 {
-            let key = object_key("s3wrk", 4096, index);
+            let key = object_key("s3wrk", 4096, None, index);
             let hits = shards
                 .iter()
                 .filter(|shard| key.starts_with(shard.as_str()))
                 .count();
             assert_eq!(hits, 1, "{key} shards={shards:?}");
         }
-        assert_eq!(parse_index(&base, &object_key("s3wrk", 4096, 42)), Some(42));
+        assert_eq!(
+            parse_index(&base, &object_key("s3wrk", 4096, None, 42)),
+            Some(42)
+        );
         assert_eq!(parse_index(&base, "s3wrk/4096/not-an-index"), None);
+
+        let namespaced = object_prefix("s3wrk", 4096, Some("node-a"));
+        let other = object_prefix("s3wrk", 4096, Some("node-b"));
+        let key = object_key("s3wrk", 4096, Some("node-a"), 42);
+        assert_eq!(key, "s3wrk/4096/node-a/0000000000000042");
+        assert_eq!(parse_index(&namespaced, &key), Some(42));
+        assert_eq!(parse_index(&other, &key), None);
+        assert_eq!(parse_index(&base, &key), None);
+        assert!(list_shard_prefixes(&namespaced, 0, 1000)
+            .iter()
+            .all(|shard| shard.starts_with(&namespaced)));
     }
 
     #[test]
@@ -1728,6 +1771,7 @@ mod tests {
     struct IndexSet {
         prefix: String,
         size: u64,
+        client_id: Option<String>,
         base: String,
         present: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     }
@@ -1750,7 +1794,7 @@ mod tests {
                 if after.is_some_and(|after| index <= after) {
                     continue;
                 }
-                let key = object_key(&self.prefix, self.size, index);
+                let key = object_key(&self.prefix, self.size, self.client_id.as_deref(), index);
                 if !key.starts_with(prefix) {
                     continue;
                 }
@@ -1789,36 +1833,48 @@ mod tests {
     async fn probe_finds_the_highest_numeric_index() {
         let prefix = "s3wrk";
         let size = 4096u64;
-        let base = object_prefix(prefix, size);
+        let base = object_prefix(prefix, size, None);
         let dense = IndexSet {
             prefix: prefix.into(),
             size,
+            client_id: None,
             base: base.clone(),
             present: std::sync::Mutex::new((0..2500).collect()),
         };
         assert_eq!(
-            highest_index(&dense, &base, prefix, size).await.unwrap(),
+            highest_index(&dense, &base, prefix, None, size)
+                .await
+                .unwrap(),
             2500
         );
 
         let sparse = IndexSet {
             prefix: prefix.into(),
             size,
+            client_id: None,
             base: base.clone(),
             present: std::sync::Mutex::new([5u64, 100, 1000].into_iter().collect()),
         };
         assert_eq!(
-            highest_index(&sparse, &base, prefix, size).await.unwrap(),
+            highest_index(&sparse, &base, prefix, None, size)
+                .await
+                .unwrap(),
             1001
         );
 
         let empty = IndexSet {
             prefix: prefix.into(),
             size,
+            client_id: None,
             base: base.clone(),
             present: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         };
-        assert_eq!(highest_index(&empty, &base, prefix, size).await.unwrap(), 0);
+        assert_eq!(
+            highest_index(&empty, &base, prefix, None, size)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     struct PageFeed {
@@ -1922,6 +1978,7 @@ mod tests {
             vec!["s3wrk/4096/".into()],
             no_direct(),
             "s3wrk",
+            None,
             4096,
         )
         .await;
@@ -1959,6 +2016,7 @@ mod tests {
             vec!["s3wrk/4096/".into()],
             no_direct(),
             "s3wrk",
+            None,
             4096,
         )
         .await;
@@ -1978,6 +2036,7 @@ mod tests {
     struct Store {
         prefix: String,
         size: u64,
+        client_id: Option<String>,
         base: String,
         present: std::sync::Mutex<std::collections::BTreeSet<u64>>,
         requested: std::sync::Mutex<Vec<u64>>,
@@ -2005,7 +2064,7 @@ mod tests {
                 if after_index.is_some_and(|after| index <= after) {
                     continue;
                 }
-                let key = object_key(&self.prefix, self.size, index);
+                let key = object_key(&self.prefix, self.size, self.client_id.as_deref(), index);
                 if !key.starts_with(prefix) {
                     continue;
                 }
@@ -2055,12 +2114,21 @@ mod tests {
     }
 
     fn store_of(indices: impl IntoIterator<Item = u64>, max_deletes: u64) -> Arc<Store> {
+        store_with(indices, max_deletes, None)
+    }
+
+    fn store_with(
+        indices: impl IntoIterator<Item = u64>,
+        max_deletes: u64,
+        client_id: Option<String>,
+    ) -> Arc<Store> {
         let prefix = "s3wrk".to_string();
         let size = 4096u64;
         Arc::new(Store {
-            base: object_prefix(&prefix, size),
+            base: object_prefix(&prefix, size, client_id.as_deref()),
             prefix,
             size,
+            client_id,
             present: std::sync::Mutex::new(indices.into_iter().collect()),
             requested: std::sync::Mutex::new(Vec::new()),
             lists: AtomicUsize::new(0),
@@ -2070,14 +2138,17 @@ mod tests {
     }
 
     fn cleanup_job(store: Arc<Store>) -> CleanupJob<Store> {
+        let client_id = store.client_id.clone();
+        let base = store.base.clone();
         CleanupJob {
             http: store,
             endpoints: 2,
             concurrency: 4,
             bucket: "bench".into(),
             prefix: "s3wrk".into(),
+            client_id,
             object_size: 4096,
-            base: object_prefix("s3wrk", 4096),
+            base,
         }
     }
 
@@ -2134,5 +2205,24 @@ mod tests {
         let written: Vec<u64> = (0..100).collect();
         let present: Vec<u64> = (0..2500).collect();
         assert_cleaned(present, &written, 2600).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_stays_inside_one_client_namespace() {
+        let id = Some("node-a".to_string());
+        let store = store_with([0u64, 1, 2], 8, id);
+        let report = cleanup_job(Arc::clone(&store))
+            .run(&[0, 1, 2])
+            .await
+            .unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(store.present.lock().unwrap().is_empty());
+        assert!(store.base.contains("/node-a/"));
+        // A legacy key is not an index of this namespace, so a delete aimed
+        // at the old layout would panic inside delete_batch.
+        assert_eq!(
+            parse_index(&store.base, &object_key("s3wrk", 4096, None, 0)),
+            None
+        );
     }
 }

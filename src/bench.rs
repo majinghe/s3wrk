@@ -5,11 +5,13 @@
 //! pre-allocated buffer in the request body and does not open a NIXL agent.
 
 use crate::cli::{object_key, Invocation, Op, Transport};
-use crate::engine::{RuntimeParts, Window};
+use crate::engine::{self, PayloadSpec, RuntimeParts, Window};
 use crate::sigv4::{self, Signer};
-use crate::stats::{self, Tally};
+use crate::stats::{self, IntervalBucket, Tally};
 use crate::wire::{self, Outcome};
 use bytes::Bytes;
+use hdrhistogram::Histogram;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,33 +76,46 @@ pub async fn run_http(invocation: Invocation) -> i32 {
             return 1;
         }
     };
-    let len = match usize::try_from(invocation.object_size) {
-        Ok(len) => len,
-        Err(_) => {
-            eprintln!("s3wrk: object size does not fit this process");
-            return 1;
-        }
-    };
-    // A pure GET never sends a body. prepare and put share one buffer.
-    let will_put = invocation.op != Op::Get || invocation.prepare_first;
-    let payload = if will_put {
-        http_payload(len)
-    } else {
-        Bytes::new()
-    };
+    if usize::try_from(invocation.object_size).is_err() {
+        eprintln!("s3wrk: object size does not fit this process");
+        return 1;
+    }
     eprintln!(
         "s3wrk: HTTP transport (NIXL not initialized), object {}, {} in flight",
         crate::size::format_bytes(invocation.object_size),
         invocation.concurrent
     );
-    drive(invocation, client, Mode::Http { payload }, Vec::new()).await
+    // The shared body is filled in `drive`. A pure GET leaves it empty.
+    drive(
+        invocation,
+        client,
+        Mode::Http {
+            payload: Bytes::new(),
+        },
+        Vec::new(),
+    )
+    .await
 }
 
-/// Object bytes for an HTTP PUT. Clones share the allocation (`Bytes`).
+/// Object bytes for an HTTP PUT under the default payload spec.
+/// Clones share the allocation (`Bytes`).
+#[cfg(test)]
 fn http_payload(len: usize) -> Bytes {
+    template_bytes(PayloadSpec::default(), len)
+}
+
+fn template_bytes(spec: PayloadSpec, len: usize) -> Bytes {
     let mut buf = vec![0u8; len];
-    crate::engine::paint_payload(&mut buf);
+    engine::fill_template(&mut buf, spec);
     Bytes::from(buf)
+}
+
+fn payload_spec(invocation: &Invocation) -> PayloadSpec {
+    PayloadSpec {
+        dedupable: invocation.dedupable,
+        compressibility: invocation.compressibility,
+        verify: invocation.verify,
+    }
 }
 
 #[derive(Clone)]
@@ -114,12 +129,55 @@ enum Mode {
     },
 }
 
+struct PreparedPayload {
+    spec: PayloadSpec,
+    template: Bytes,
+}
+
 async fn drive(
     invocation: Invocation,
     client: reqwest::Client,
-    mode: Mode,
+    mut mode: Mode,
     mut windows: Vec<Window>,
 ) -> i32 {
+    match &invocation.client_id {
+        crate::cli::ClientId::Legacy => eprintln!(
+            "s3wrk: client-id legacy; keys are {{prefix}}/{{size}}/{{index}} and concurrent s3wrk processes share that prefix"
+        ),
+        crate::cli::ClientId::Generated(id) => eprintln!(
+            "s3wrk: client-id {id} (generated; pass --client-id {id} so a later get reads this working set)"
+        ),
+        crate::cli::ClientId::Explicit(id) => eprintln!("s3wrk: client-id {id}"),
+    }
+    let spec = payload_spec(&invocation);
+    let object_len = usize::try_from(invocation.object_size).unwrap_or(0);
+    // A pure GET with the default payload never reads the template. Verify
+    // and a non-dedupable or compressible PUT do.
+    let will_put = invocation.op != Op::Get || invocation.prepare_first;
+    let need_template = will_put || spec.needs_per_object() || !spec.matches_startup_paint();
+    let template = if need_template && object_len > 0 {
+        template_bytes(spec, object_len)
+    } else {
+        Bytes::new()
+    };
+    // RDMA windows were painted with the historical pattern before registration.
+    // Repaint only when compressibility changes those bytes. Dedup and verify
+    // stamp per object later, outside the timer, and do not need this copy.
+    if matches!(mode, Mode::Rdma { .. }) && will_put && !spec.matches_startup_paint() {
+        for window in &mut windows {
+            window
+                .bytes_mut(object_len)
+                .copy_from_slice(&template[..object_len]);
+        }
+    }
+    if let Mode::Http { payload } = &mut mode {
+        // Default HTTP PUTs share one refcounted buffer. A per-object stamp
+        // cannot, so that path leaves this empty and copies from `template`.
+        if will_put && !spec.needs_per_object() {
+            *payload = template.clone();
+        }
+    }
+    let prepared_payload = PreparedPayload { spec, template };
     // Control-plane calls carry no NIXL headers. The bucket has to exist
     // before prepare, put, or get sends a data request.
     if let Err(err) = crate::s3api::ensure_bucket(&client, &invocation).await {
@@ -133,6 +191,7 @@ async fn drive(
             &invocation,
             &client,
             &mode,
+            &prepared_payload,
             std::mem::take(&mut windows),
             Phase {
                 name: "prepare",
@@ -205,8 +264,15 @@ async fn drive(
             }
         }
     };
-    let (_code, _windows, report, created) =
-        phase(&invocation, &client, &mode, windows, phase_spec).await;
+    let (_code, _windows, report, created) = phase(
+        &invocation,
+        &client,
+        &mode,
+        &prepared_payload,
+        windows,
+        phase_spec,
+    )
+    .await;
     // Prepared keys, not every GET that was attempted. Standalone get passes
     // an empty list and deletes whatever the prefix list returns.
     let cleanup_keys: &[u64] = match invocation.op {
@@ -239,7 +305,11 @@ async fn finish(
     emit(invocation, report);
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if invocation.clears_objects() {
-        let prefix = crate::cli::object_prefix(&invocation.prefix, invocation.object_size);
+        let prefix = crate::cli::object_prefix(
+            &invocation.prefix,
+            invocation.object_size,
+            invocation.client_id.as_key_component(),
+        );
         let hosts = invocation.endpoints.len();
         eprintln!(
             "s3wrk: cleaning {bucket}/{prefix} across {hosts} host(s), concurrency {conc}",
@@ -316,7 +386,13 @@ impl ReadSet {
 }
 
 fn emit(invocation: &Invocation, report: &stats::Report) {
-    if report.exit_code == 2 {
+    if report.verify_failures > 0 {
+        eprintln!(
+            "s3wrk: payload verification failed on {} operation(s)",
+            report.verify_failures
+        );
+    }
+    if report.exit_code == 2 && report.verify_failures == 0 {
         match invocation.transport {
             Transport::Rdma => eprintln!(
                 "s3wrk: finished without a usable RDMA receipt, or a 2xx response omitted {}",
@@ -327,10 +403,47 @@ fn emit(invocation: &Invocation, report: &stats::Report) {
             }
         }
     }
+    if let Some(intervals) = &report.intervals {
+        write_interval_series(invocation, intervals);
+    }
     if invocation.json {
         println!("{}", stats::format_json(report));
     } else {
         print!("{}", stats::format_text(report));
+    }
+}
+
+/// `--interval-file` (other than `-`) receives the series. Otherwise a text
+/// run prints it on stdout before the summary, and `--json` keeps stdout as
+/// one document with the series embedded.
+fn write_interval_series(invocation: &Invocation, intervals: &[stats::IntervalReport]) {
+    let dest = invocation.interval_file.as_deref();
+    if dest.is_none() || dest == Some("-") {
+        if invocation.json {
+            return;
+        }
+        if let Err(err) = stats::write_intervals(
+            &mut std::io::stdout().lock(),
+            invocation.interval_format,
+            intervals,
+        ) {
+            eprintln!("s3wrk: interval series: {err}");
+        }
+        println!();
+        return;
+    }
+    let path = dest.unwrap_or_default();
+    match std::fs::File::create(path) {
+        Ok(mut file) => {
+            if let Err(err) =
+                stats::write_intervals(&mut file, invocation.interval_format, intervals)
+            {
+                eprintln!("s3wrk: interval series {path}: {err}");
+            } else {
+                eprintln!("s3wrk: wrote {} intervals to {path}", intervals.len());
+            }
+        }
+        Err(err) => eprintln!("s3wrk: interval series {path}: {err}"),
     }
 }
 
@@ -343,6 +456,7 @@ async fn phase(
     invocation: &Invocation,
     client: &reqwest::Client,
     mode: &Mode,
+    payload: &PreparedPayload,
     windows: Vec<Window>,
     spec: Phase,
 ) -> (i32, Vec<Window>, stats::Report, Vec<u64>) {
@@ -357,6 +471,8 @@ async fn phase(
             host_header: ep.host_header(),
         })
         .collect();
+    let object_len = usize::try_from(invocation.object_size).unwrap_or(0);
+    let record_ttfb = !spec.put && matches!(mode, Mode::Http { .. });
     let shared = Arc::new(Shared {
         endpoints,
         access_key: invocation.access_key.clone(),
@@ -364,15 +480,22 @@ async fn phase(
         region: invocation.region.clone(),
         bucket: invocation.bucket.clone(),
         prefix: invocation.prefix.clone(),
+        client_key: invocation.client_id.as_key_component().map(str::to_string),
         object_size: invocation.object_size,
+        object_len,
         object_size_str: invocation.object_size.to_string(),
         client: client.clone(),
         mode: mode.clone(),
+        spec: payload.spec,
+        template: payload.template.clone(),
+        verify: invocation.verify,
         put: spec.put,
         limit: spec.limit,
         keys: spec.keys,
         measure_start,
         deadline,
+        interval: invocation.interval,
+        record_ttfb,
         issued: AtomicU64::new(0),
         measured_issued: AtomicU64::new(0),
         successful: AtomicU64::new(0),
@@ -380,7 +503,9 @@ async fn phase(
         missing_reply: AtomicU64::new(0),
         missing_reply_2xx: AtomicU64::new(0),
         rdma_receipts: AtomicU64::new(0),
+        verify_failures: AtomicU64::new(0),
         errors: Mutex::new(Vec::new()),
+        intervals: Mutex::new(BTreeMap::new()),
     });
 
     let slots: Vec<Option<Window>> = match mode {
@@ -394,17 +519,24 @@ async fn phase(
     }
     let mut windows = Vec::with_capacity(joins.len());
     let mut created = Vec::new();
-    let mut latencies = Vec::new();
+    let mut latency = stats::latency_histogram();
+    let mut ttfb = stats::latency_histogram();
+    let mut saw_ttfb = false;
     for join in joins {
         match join.await {
-            Ok((Some(window), keys, worker_latencies)) => {
-                windows.push(window);
-                created.extend(keys);
-                latencies.extend(worker_latencies);
-            }
-            Ok((None, keys, worker_latencies)) => {
-                created.extend(keys);
-                latencies.extend(worker_latencies);
+            Ok(done) => {
+                if let Some(window) = done.window {
+                    windows.push(window);
+                }
+                created.extend(done.created);
+                latency
+                    .add(&done.latency)
+                    .expect("worker latency histograms share bounds");
+                if let Some(worker_ttfb) = done.ttfb.filter(|hist| !hist.is_empty()) {
+                    ttfb.add(&worker_ttfb)
+                        .expect("worker ttfb histograms share bounds");
+                    saw_ttfb = true;
+                }
             }
             Err(err) => eprintln!("s3wrk: worker stopped: {err}"),
         }
@@ -424,6 +556,20 @@ async fn phase(
             eprintln!("s3wrk: {message}");
         }
     }
+    let (intervals, steady) = if let Some(step) = invocation.interval {
+        let buckets = {
+            let mut guard = shared
+                .intervals
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let (rows, steady) =
+            stats::finalize_intervals(buckets, step, elapsed, invocation.interval_trim);
+        (Some(rows), steady)
+    } else {
+        (None, None)
+    };
     let report = stats::report(
         spec.name,
         invocation.transport,
@@ -431,21 +577,63 @@ async fn phase(
         invocation.concurrent,
         elapsed,
         &tally,
-        latencies,
+        &latency,
+        saw_ttfb.then_some(&ttfb),
+        intervals,
+        steady,
+        invocation.client_id.label(),
     );
     (report.exit_code, windows, report, created)
 }
 
-async fn worker(
-    shared: Arc<Shared>,
+struct WorkerDone {
     window: Option<Window>,
-) -> (Option<Window>, Vec<u64>, Vec<u64>) {
+    created: Vec<u64>,
+    latency: Histogram<u64>,
+    ttfb: Option<Histogram<u64>>,
+}
+
+/// Per-worker scratch used only when the payload is not the shared template.
+/// PUT verify/dedup fills `put` before the timer. GET verify poisons `recv`
+/// before the timer and compares it after.
+struct Scratch {
+    put: Vec<u8>,
+    recv: Vec<u8>,
+}
+
+struct OpenInterval {
+    index: u64,
+    bucket: IntervalBucket,
+}
+
+struct Transfer {
+    outcome: Outcome,
+    elapsed_ns: u64,
+    ttfb_ns: Option<u64>,
+    completed: Instant,
+}
+
+async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
     // Local to the worker. Failures are not recorded, so a 503 storm does not
     // allocate an index per attempt. Only a successful PUT/prepare is a key.
     let mut created = Vec::new();
-    // Per-worker latency buffer avoids global Mutex contention on every op.
-    let mut latencies = Vec::new();
+    // One histogram per worker. Merging at the end avoids a lock on every op.
+    let mut latency = stats::latency_histogram();
+    let mut ttfb = shared.record_ttfb.then(stats::latency_histogram);
+    let mut open: Option<OpenInterval> = None;
     let mut signer = Signer::new(&shared.access_key, &shared.secret_key, &shared.region);
+    let mut scratch = Scratch {
+        put: if shared.put && shared.spec.needs_per_object() {
+            shared.template.to_vec()
+        } else {
+            Vec::new()
+        },
+        recv: if !shared.put && shared.verify {
+            vec![0u8; shared.object_len]
+        } else {
+            Vec::new()
+        },
+    };
     let dram_buf = match (&shared.mode, window.as_ref()) {
         (Mode::Rdma { .. }, Some(win)) => match wire::dram_buffer(win.addr(), shared.object_size) {
             Ok(buf) => Some(buf),
@@ -454,7 +642,12 @@ async fn worker(
                 tally.account_transport_error();
                 shared.add_tally(&tally);
                 shared.push_error(err);
-                return (window, created, latencies);
+                return WorkerDone {
+                    window,
+                    created,
+                    latency,
+                    ttfb,
+                };
             }
         },
         _ => None,
@@ -462,17 +655,40 @@ async fn worker(
     while let Some(index) = shared.next_index() {
         let key_index = shared.keys.object_index(index);
         let endpoint = &shared.endpoints[index as usize % shared.endpoints.len()];
-        let key = object_key(&shared.prefix, shared.object_size, key_index);
-        match execute(&shared, &mut signer, dram_buf.as_deref(), endpoint, &key).await {
-            Ok((outcome, elapsed_ns, completed_at)) => {
-                if shared.put && outcome.is_success() {
+        let key = object_key(
+            &shared.prefix,
+            shared.object_size,
+            shared.client_key.as_deref(),
+            key_index,
+        );
+        match execute(
+            &shared,
+            &mut signer,
+            dram_buf.as_deref(),
+            &mut window,
+            &mut scratch,
+            endpoint,
+            &key,
+            key_index,
+        )
+        .await
+        {
+            Ok(transfer) => {
+                if shared.put && transfer.outcome.is_success() {
                     created.push(key_index);
                 }
-                if shared.in_measurement_window(completed_at) {
-                    if outcome.is_success() {
-                        latencies.push(elapsed_ns);
-                    }
-                    shared.record(outcome, &endpoint.origin, &key);
+                if shared.in_measurement_window(transfer.completed) {
+                    note_sample(
+                        &shared,
+                        &mut latency,
+                        &mut ttfb,
+                        &mut open,
+                        &transfer.outcome,
+                        transfer.elapsed_ns,
+                        transfer.ttfb_ns,
+                        transfer.completed,
+                    );
+                    shared.record(transfer.outcome, &endpoint.origin, &key);
                 }
             }
             Err((err, completed_at)) => {
@@ -480,6 +696,20 @@ async fn worker(
                     let mut tally = Tally::default();
                     tally.account_transport_error();
                     shared.add_tally(&tally);
+                    note_sample(
+                        &shared,
+                        &mut latency,
+                        &mut ttfb,
+                        &mut open,
+                        &Outcome::Rejected {
+                            status: 0,
+                            had_receipt: false,
+                            reason: err.clone(),
+                        },
+                        0,
+                        None,
+                        completed_at,
+                    );
                     shared.push_error(format!(
                         "{} {} {key}: {err}",
                         if shared.put { "PUT" } else { "GET" },
@@ -489,16 +719,68 @@ async fn worker(
             }
         }
     }
-    (window, created, latencies)
+    if let Some(slot) = open.take() {
+        shared.merge_interval(slot.index, slot.bucket);
+    }
+    WorkerDone {
+        window,
+        created,
+        latency,
+        ttfb,
+    }
+}
+
+fn note_sample(
+    shared: &Shared,
+    latency: &mut Histogram<u64>,
+    ttfb: &mut Option<Histogram<u64>>,
+    open: &mut Option<OpenInterval>,
+    outcome: &Outcome,
+    elapsed_ns: u64,
+    ttfb_ns: Option<u64>,
+    completed: Instant,
+) {
+    if outcome.is_success() {
+        stats::record_ns(latency, elapsed_ns);
+        if let (Some(hist), Some(ns)) = (ttfb.as_mut(), ttfb_ns) {
+            stats::record_ns(hist, ns);
+        }
+    }
+    let Some(step) = shared.interval else {
+        return;
+    };
+    let index = stats::interval_index(completed, shared.measure_start, step);
+    if open.as_ref().is_some_and(|slot| slot.index != index) {
+        if let Some(slot) = open.take() {
+            shared.merge_interval(slot.index, slot.bucket);
+        }
+    }
+    let slot = open.get_or_insert_with(|| OpenInterval {
+        index,
+        bucket: IntervalBucket::new(),
+    });
+    if outcome.is_success() {
+        slot.bucket.ops += 1;
+        slot.bucket.bytes = slot.bucket.bytes.saturating_add(shared.object_size);
+        stats::record_ns(&mut slot.bucket.latency, elapsed_ns);
+    } else {
+        slot.bucket.errors += 1;
+        if outcome.is_verify_mismatch() {
+            slot.bucket.verify_failures += 1;
+        }
+    }
 }
 
 async fn execute(
     shared: &Shared,
     signer: &mut Signer,
     dram_buf: Option<&str>,
+    window: &mut Option<Window>,
+    scratch: &mut Scratch,
     endpoint: &EndpointTarget,
     key: &str,
-) -> Result<(Outcome, u64, Instant), (String, Instant)> {
+    key_index: u64,
+) -> Result<Transfer, (String, Instant)> {
     match &shared.mode {
         Mode::Rdma { .. } => {
             let Some(buffer) = dram_buf else {
@@ -507,9 +789,9 @@ async fn execute(
                     Instant::now(),
                 ));
             };
-            execute_rdma(shared, signer, buffer, endpoint, key).await
+            execute_rdma(shared, signer, buffer, window, endpoint, key, key_index).await
         }
-        Mode::Http { .. } => execute_http(shared, signer, endpoint, key).await,
+        Mode::Http { .. } => execute_http(shared, signer, scratch, endpoint, key, key_index).await,
     }
 }
 
@@ -517,9 +799,25 @@ async fn execute_rdma(
     shared: &Shared,
     signer: &mut Signer,
     buffer: &str,
+    window: &mut Option<Window>,
     endpoint: &EndpointTarget,
     key: &str,
-) -> Result<(Outcome, u64, Instant), (String, Instant)> {
+    key_index: u64,
+) -> Result<Transfer, (String, Instant)> {
+    // Stamp or poison before signing so neither sits inside the timed section.
+    // The NIC reads or writes the registered window; the HTTP body stays empty.
+    if let Some(win) = window.as_mut() {
+        if shared.put && shared.spec.needs_per_object() {
+            engine::prepare_object_bytes(
+                win.bytes_mut(shared.object_len),
+                &shared.template,
+                shared.spec,
+                key_index,
+            );
+        } else if !shared.put && shared.verify {
+            engine::poison_payload(win.bytes_mut(shared.object_len));
+        }
+    }
     let (agent_name, metadata_b64) = match &shared.mode {
         Mode::Rdma {
             agent_name,
@@ -596,37 +894,75 @@ async fn execute_rdma(
     }
     let completed = Instant::now();
     let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
-    Ok((
-        wire::classify(status, &headers, body_len, 200, shared.object_size),
+    let mut outcome = wire::classify(status, &headers, body_len, 200, shared.object_size);
+    // The compare is after the timer. A window the server never wrote is
+    // still the poison pattern and fails here.
+    if shared.verify && !shared.put && outcome.is_success() {
+        let matched = window.as_mut().is_some_and(|win| {
+            engine::contents_match(
+                win.bytes_mut(shared.object_len),
+                &shared.template,
+                shared.spec,
+                key_index,
+            )
+        });
+        if !matched {
+            outcome = Outcome::VerifyMismatch {
+                had_receipt: outcome.had_receipt(),
+            };
+        }
+    }
+    Ok(Transfer {
+        outcome,
         elapsed_ns,
+        ttfb_ns: None,
         completed,
-    ))
+    })
 }
 
 async fn execute_http(
     shared: &Shared,
     signer: &mut Signer,
+    scratch: &mut Scratch,
     endpoint: &EndpointTarget,
     key: &str,
-) -> Result<(Outcome, u64, Instant), (String, Instant)> {
-    let body = match &shared.mode {
-        Mode::Http { payload } if shared.put => {
-            if payload.len() as u64 != shared.object_size {
-                return Err((
-                    "internal: HTTP payload length does not match the object size".into(),
-                    Instant::now(),
-                ));
+    key_index: u64,
+) -> Result<Transfer, (String, Instant)> {
+    // Unique content is copied into a `Bytes` before the timer. The default
+    // path only bumps the refcount of the shared buffer.
+    let body = if shared.put {
+        if shared.spec.needs_per_object() {
+            engine::prepare_object_bytes(
+                &mut scratch.put,
+                &shared.template,
+                shared.spec,
+                key_index,
+            );
+            Some(Bytes::copy_from_slice(&scratch.put))
+        } else {
+            match &shared.mode {
+                Mode::Http { payload } => {
+                    if payload.len() != shared.object_len {
+                        return Err((
+                            "internal: HTTP payload length does not match the object size".into(),
+                            Instant::now(),
+                        ));
+                    }
+                    Some(payload.clone())
+                }
+                Mode::Rdma { .. } => {
+                    return Err((
+                        "internal: HTTP request while transport is rdma".into(),
+                        Instant::now(),
+                    ));
+                }
             }
-            // Refcount bump. Every PUT sends the same pre-allocated buffer.
-            Some(payload.clone())
         }
-        Mode::Http { .. } => None,
-        Mode::Rdma { .. } => {
-            return Err((
-                "internal: HTTP request while transport is rdma".into(),
-                Instant::now(),
-            ));
+    } else {
+        if shared.verify {
+            engine::poison_payload(&mut scratch.recv);
         }
+        None
     };
     let uri = sigv4::object_uri(&shared.bucket, key);
     let url = format!("{}{uri}", endpoint.origin);
@@ -681,21 +1017,42 @@ async fn execute_http(
     let status = response.status().as_u16();
     // Stream-drain the body chunk by chunk so the transfer is end-to-end and
     // the length is real without allocating a full 64 MiB buffer per GET.
+    // `--verify` is the exception: the bytes have to be retained so the
+    // compare can run after the timer. TTFB is the first non-empty chunk.
     let mut body_len = 0u64;
+    let mut filled = 0usize;
+    let mut ttfb_ns = None;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|err| (err.to_string(), Instant::now()))?
     {
+        if ttfb_ns.is_none() && !chunk.is_empty() && !shared.put {
+            ttfb_ns = Some(started.elapsed().as_nanos() as u64);
+        }
         body_len += chunk.len() as u64;
+        if shared.verify && !shared.put {
+            let room = scratch.recv.len().saturating_sub(filled);
+            let n = room.min(chunk.len());
+            scratch.recv[filled..filled + n].copy_from_slice(&chunk[..n]);
+            filled += n;
+        }
     }
     let completed = Instant::now();
     let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
-    Ok((
-        wire::classify_http(status, body_len, shared.put, shared.object_size),
+    let mut outcome = wire::classify_http(status, body_len, shared.put, shared.object_size);
+    if shared.verify && !shared.put && outcome.is_success() {
+        let got = &scratch.recv[..filled.min(scratch.recv.len())];
+        if !engine::contents_match(got, &shared.template, shared.spec, key_index) {
+            outcome = Outcome::VerifyMismatch { had_receipt: false };
+        }
+    }
+    Ok(Transfer {
+        outcome,
         elapsed_ns,
+        ttfb_ns,
         completed,
-    ))
+    })
 }
 
 /// Headers on an RDMA data request. The body stays empty; NIXL moves the bytes.
@@ -738,15 +1095,22 @@ struct Shared {
     region: String,
     bucket: String,
     prefix: String,
+    client_key: Option<String>,
     object_size: u64,
+    object_len: usize,
     object_size_str: String,
     client: reqwest::Client,
     mode: Mode,
+    spec: PayloadSpec,
+    template: Bytes,
+    verify: bool,
     put: bool,
     limit: Option<u64>,
     keys: ReadSet,
     measure_start: Instant,
     deadline: Option<Instant>,
+    interval: Option<Duration>,
+    record_ttfb: bool,
     issued: AtomicU64,
     measured_issued: AtomicU64,
     successful: AtomicU64,
@@ -754,7 +1118,9 @@ struct Shared {
     missing_reply: AtomicU64,
     missing_reply_2xx: AtomicU64,
     rdma_receipts: AtomicU64,
+    verify_failures: AtomicU64,
     errors: Mutex<Vec<String>>,
+    intervals: Mutex<BTreeMap<u64, IntervalBucket>>,
 }
 
 impl Shared {
@@ -814,6 +1180,20 @@ impl Shared {
             .fetch_add(tally.missing_reply_2xx, Ordering::Relaxed);
         self.rdma_receipts
             .fetch_add(tally.rdma_receipts, Ordering::Relaxed);
+        self.verify_failures
+            .fetch_add(tally.verify_failures, Ordering::Relaxed);
+    }
+
+    fn merge_interval(&self, index: u64, bucket: IntervalBucket) {
+        let mut map = self.intervals.lock().unwrap_or_else(|err| err.into_inner());
+        match map.entry(index) {
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().merge(bucket);
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(bucket);
+            }
+        }
     }
 
     fn push_error(&self, message: String) {
@@ -832,6 +1212,7 @@ impl Shared {
             missing_reply: self.missing_reply.load(Ordering::Relaxed),
             missing_reply_2xx: self.missing_reply_2xx.load(Ordering::Relaxed),
             rdma_receipts: self.rdma_receipts.load(Ordering::Relaxed),
+            verify_failures: self.verify_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -846,6 +1227,7 @@ fn outcome_message(outcome: &Outcome) -> String {
             wire::RDMA_REPLY_HEADER
         ),
         Outcome::Rejected { status, reason, .. } => format!("HTTP {status}: {reason}"),
+        Outcome::VerifyMismatch { .. } => "payload verification failed".into(),
     }
 }
 
@@ -960,7 +1342,7 @@ mod tests {
         }
         paths.sort();
         let mut want: Vec<_> = (0..4)
-            .map(|index| format!("/bench/{}", object_key("s3wrk", 128, index)))
+            .map(|index| format!("/bench/{}", object_key("s3wrk", 128, None, index)))
             .collect();
         want.sort();
         assert_eq!(paths, want);
@@ -1144,7 +1526,7 @@ mod tests {
         assert_eq!(object_hits(&hits, "PUT").len(), attempts as usize);
         let mut want: Vec<_> = ok
             .iter()
-            .map(|index| object_key("s3wrk", 8, *index))
+            .map(|index| object_key("s3wrk", 8, None, *index))
             .collect();
         want.sort();
         assert_eq!(deleted_keys(&hits), want);
@@ -1183,7 +1565,7 @@ mod tests {
         assert_eq!(got, ok.to_vec());
         let mut want: Vec<_> = ok
             .iter()
-            .map(|index| object_key("s3wrk", 8, *index))
+            .map(|index| object_key("s3wrk", 8, None, *index))
             .collect();
         want.sort();
         assert_eq!(deleted_keys(&hits), want);
@@ -1256,6 +1638,117 @@ mod tests {
         assert_eq!(object_hits(&mock.hits(), "GET").len(), 4);
     }
 
+    #[tokio::test]
+    async fn http_verify_accepts_echoed_bytes_and_rejects_the_shared_paint() {
+        let mock = Arc::new(Mock::echoing(64));
+        let port = spawn(&mock).await;
+        let mut inv = http_inv(&[port], Op::Get, 64, 3, 2, true, true);
+        inv.verify = true;
+        let code = timeout(run_http(inv)).await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        let puts = object_hits(&hits, "PUT");
+        assert_eq!(puts.len(), 3);
+        let mut bodies: Vec<_> = puts.iter().map(|hit| hit.body.clone()).collect();
+        bodies.sort();
+        bodies.dedup();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "verify must stamp a different image per key"
+        );
+
+        let bad = Arc::new(Mock::new(64, 64));
+        let port = spawn(&bad).await;
+        let mut inv = http_inv(&[port], Op::Get, 64, 2, 1, true, true);
+        inv.verify = true;
+        assert_eq!(timeout(run_http(inv)).await, 2);
+    }
+
+    #[tokio::test]
+    async fn http_dedup_stamp_and_compressibility_are_visible_on_the_wire() {
+        let mock = Arc::new(Mock::new(64, 64));
+        let port = spawn(&mock).await;
+        let mut inv = http_inv(&[port], Op::Put, 64, 2, 1, false, true);
+        inv.dedupable = false;
+        assert_eq!(timeout(run_http(inv)).await, 0);
+        let puts = object_hits(&mock.hits(), "PUT");
+        assert_eq!(puts.len(), 2);
+        let mut by_index: Vec<_> = puts
+            .iter()
+            .map(|hit| (path_index(&hit.path).unwrap(), hit.body.clone()))
+            .collect();
+        by_index.sort_by_key(|(index, _)| *index);
+        assert_eq!(&by_index[0].1[..8], &0u64.to_le_bytes());
+        assert_eq!(&by_index[1].1[..8], &1u64.to_le_bytes());
+        assert_eq!(&by_index[0].1[8..16], &0u64.to_le_bytes());
+        // Only the 16-byte header differs. The template tail is shared.
+        assert_eq!(by_index[0].1[16..], by_index[1].1[16..]);
+        assert_ne!(by_index[0].1, by_index[1].1);
+
+        let mock = Arc::new(Mock::new(128, 128));
+        let port = spawn(&mock).await;
+        let mut inv = http_inv(&[port], Op::Put, 128, 2, 1, false, true);
+        inv.compressibility = Some(100);
+        assert_eq!(timeout(run_http(inv)).await, 0);
+        for hit in object_hits(&mock.hits(), "PUT") {
+            assert!(hit.body.iter().all(|byte| *byte == 0));
+            assert_eq!(hit.body.len(), 128);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_client_id_namespaces_keys_and_cleanup() {
+        let mock = Arc::new(Mock::new(32, 32));
+        let port = spawn(&mock).await;
+        let mut inv = http_inv(&[port], Op::Put, 32, 2, 1, false, false);
+        inv.client_id = crate::cli::ClientId::Explicit("node-a".into());
+        assert_eq!(timeout(run_http(inv)).await, 0);
+        let hits = mock.hits();
+        let paths: Vec<_> = object_hits(&hits, "PUT")
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert!(paths.iter().all(|path| path.contains("/s3wrk/32/node-a/")));
+        let deleted = deleted_keys(&hits);
+        assert_eq!(deleted.len(), 2);
+        assert!(deleted
+            .iter()
+            .all(|key| key.starts_with("s3wrk/32/node-a/")));
+        assert!(deleted.iter().all(|key| !key.starts_with("s3wrk/32/000")));
+    }
+
+    #[tokio::test]
+    async fn http_interval_file_records_completed_ops() {
+        let mock = Arc::new(Mock::new(16, 16));
+        let port = spawn(&mock).await;
+        let path = std::env::temp_dir().join(format!(
+            "s3wrk-interval-{}-{}.csv",
+            std::process::id(),
+            port
+        ));
+        let mut inv = http_inv(&[port], Op::Put, 16, 1, 2, false, true);
+        inv.objects = None;
+        inv.duration = Some(Duration::from_millis(80));
+        inv.interval = Some(Duration::from_millis(20));
+        inv.interval_file = Some(path.display().to_string());
+        assert_eq!(timeout(run_http(inv)).await, 0);
+        let csv = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+        let _ = std::fs::remove_file(&path);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "index,start_s,end_s,ops,errors,verify_failures,ops_per_s,mib_per_s,p50_ms,p99_ms"
+        );
+        let rows: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        assert!(!rows.is_empty(), "series was empty:\n{csv}");
+        let ops: u64 = rows
+            .iter()
+            .map(|line| line.split(',').nth(3).unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert!(ops > 0, "{csv}");
+    }
+
     #[test]
     fn measurement_window_excludes_warmup_and_post_deadline() {
         let base = Instant::now();
@@ -1269,17 +1762,24 @@ mod tests {
             region: "us-east-1".into(),
             bucket: "bench".into(),
             prefix: "s3wrk".into(),
+            client_key: None,
             object_size: 64,
+            object_len: 64,
             object_size_str: "64".into(),
             client,
             mode: Mode::Http {
                 payload: Bytes::new(),
             },
+            spec: PayloadSpec::default(),
+            template: Bytes::new(),
+            verify: false,
             put: false,
             limit: None,
             keys: ReadSet::Sequential,
             measure_start,
             deadline: Some(deadline),
+            interval: None,
+            record_ttfb: false,
             issued: AtomicU64::new(0),
             measured_issued: AtomicU64::new(0),
             successful: AtomicU64::new(0),
@@ -1287,7 +1787,9 @@ mod tests {
             missing_reply: AtomicU64::new(0),
             missing_reply_2xx: AtomicU64::new(0),
             rdma_receipts: AtomicU64::new(0),
+            verify_failures: AtomicU64::new(0),
             errors: Mutex::new(Vec::new()),
+            intervals: Mutex::new(BTreeMap::new()),
         };
         assert!(!shared.in_measurement_window(base + Duration::from_millis(99)));
         assert!(shared.in_measurement_window(measure_start));
@@ -1335,6 +1837,14 @@ mod tests {
             transport: Transport::Http,
             nixl_workers: 1,
             pthr_delay_us: 0,
+            verify: false,
+            dedupable: true,
+            compressibility: None,
+            interval: None,
+            interval_format: crate::cli::IntervalFormat::Csv,
+            interval_file: None,
+            interval_trim: 0,
+            client_id: crate::cli::ClientId::Legacy,
         }
     }
 
@@ -1384,7 +1894,7 @@ mod tests {
         assert!(!deletes.is_empty(), "cleanup did not POST DeleteObjects");
         let body = String::from_utf8_lossy(&deletes[0].body);
         for index in 0..objects {
-            let key = object_key("s3wrk", size, index);
+            let key = object_key("s3wrk", size, None, index);
             assert!(body.contains(&key), "delete body missing {key}: {body}");
         }
     }
@@ -1421,6 +1931,9 @@ mod tests {
         /// When set, object PUTs whose index is absent return HTTP 503.
         /// `None` means every PUT succeeds.
         put_ok: Option<std::collections::HashSet<u64>>,
+        /// GET of an object returns the body last PUT to that path.
+        echo: bool,
+        stored: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     }
 
     impl Mock {
@@ -1432,7 +1945,15 @@ mod tests {
                 hits: Mutex::new(Vec::new()),
                 get_body: painted,
                 put_ok: None,
+                echo: false,
+                stored: Mutex::new(std::collections::HashMap::new()),
             }
+        }
+
+        fn echoing(object_size: usize) -> Self {
+            let mut mock = Self::new(object_size, object_size);
+            mock.echo = true;
+            mock
         }
 
         fn failing_puts(object_size: usize, get_len: usize, ok: &[u64]) -> Self {
@@ -1479,7 +2000,29 @@ mod tests {
     }
 
     fn respond(mock: &Mock, hit: &Hit) -> Vec<u8> {
+        if hit.method == "PUT" && hit.path.contains("/s3wrk/") && mock.echo {
+            let rejected = mock
+                .put_ok
+                .as_ref()
+                .is_some_and(|ok| path_index(&hit.path).is_none_or(|index| !ok.contains(&index)));
+            if !rejected {
+                mock.stored
+                    .lock()
+                    .unwrap()
+                    .insert(hit.path.clone(), hit.body.clone());
+            }
+        }
         if hit.method == "GET" && hit.path.contains("/s3wrk/") {
+            if mock.echo {
+                let body = mock
+                    .stored
+                    .lock()
+                    .unwrap()
+                    .get(&hit.path)
+                    .cloned()
+                    .unwrap_or_default();
+                return chunked(&body);
+            }
             return chunked(&mock.get_body);
         }
         if hit.method == "GET" {

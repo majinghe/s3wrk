@@ -31,7 +31,7 @@ Addressing is path-style. `--host` takes node data IPs (repeat the flag or separ
 `--transport http` keeps the rest of the benchmark the same:
 
 - Object sizes up to 64 MiB, one request per object.
-- Keys are `{prefix}/{size}/{index:016}` (`--prefix` defaults to `s3wrk`), for example `s3wrk/4194304/0000000000000007`.
+- Keys are `{prefix}/{size}/{client-id}/{index:016}` (`--prefix` defaults to `s3wrk`). A fresh process generates the client id. `--client-id legacy` keeps the historical `s3wrk/4194304/0000000000000007` layout.
 - `--concurrent`, `--duration`, `--objects`, and `--host` round-robin match the RDMA run.
 - The reqwest pool uses the same settings. `pool_max_idle_per_host` is the larger of `--concurrent` and `--cleanup-concurrency`.
 - Data-path SigV4 uses `UNSIGNED-PAYLOAD`.
@@ -73,7 +73,7 @@ ulimit -l unlimited
 
 `cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket when `--transport rdma` is selected (the default). The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails. `--transport http` does not open NIXL, so that binary can still run an HTTP benchmark.
 
-`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including `--transport`, the default bucket, the 3000 `--objects` default, `--noclear`, and `--cleanup-concurrency`), size and duration parsing, the window size class, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup, reply-header handling, the summary, and `--transport http` against a mock HTTP server (`put`, `get`, `prepare`, `get --prepare`, and cleanup). A put where almost every request is HTTP 503 checks that cleanup deletes only the objects that were stored. Those tests check that HTTP mode does not send `x-rustfs-nixl-*`. RDMA still treats a missing `x-amz-rdma-reply` as a failure.
+`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including `--transport`, the default bucket, the 3000 `--objects` default, `--noclear`, `--cleanup-concurrency`, `--verify`, `--interval`, `--client-id`, `--dedupable`, and `--compressibility`), size and duration parsing, the window size class, payload stamps, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup (including a client-id namespace), reply-header handling, HdrHistogram summaries, interval CSV/JSONL, and `--transport http` against a mock HTTP server (`put`, `get`, `prepare`, `get --prepare`, cleanup, verify, dedup, compressibility, and client id). A put where almost every request is HTTP 503 checks that cleanup deletes only the objects that were stored. Those tests check that HTTP mode does not send `x-rustfs-nixl-*`. RDMA still treats a missing `x-amz-rdma-reply` as a failure. Payload checks for RDMA use the same stamp and compare functions as HTTP; the registered-window path is not exercised without NIXL.
 
 Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
 
@@ -83,9 +83,9 @@ Credentials may be passed as flags or as `S3WRK_ACCESS_KEY` / `AWS_ACCESS_KEY_ID
 
 `--bucket` defaults to `s3wrk-rustfs-bench`. `S3WRK_BUCKET` is used when the flag is omitted. Before `put`, `get`, or `prepare`, s3wrk sends a signed path-style `PUT /<bucket>` (CreateBucket) to the first host. That call is ordinary HTTP: it does not carry NIXL headers. HTTP 200 (any 2xx) and HTTP 409 `BucketAlreadyOwnedByYou` or `BucketAlreadyExists` are success. Any other response stops the run before benchmark traffic.
 
-After `put` or `get` finishes, s3wrk deletes the keys that run actually wrote, in batches of 1000 (`POST /<bucket>?delete` with `Quiet=true`, `Content-MD5`, and the SHA-256 payload hash). A failed PUT is not a key: cleanup does not walk `0..attempted`, so a run of fast HTTP 503s deletes only the objects that landed. Those deletes run in parallel, default `--cleanup-concurrency` 32, spread across every `--host`, and reuse the HTTP connection pool. A short ListObjectsV2 probe runs at the same time and removes any older objects that share `{prefix}/{size}/`. When that span is a dense block of at most a few thousand shards, the list is parallel; a huge sparse index is paged from the objects that exist, not from the holes. If nothing remains after the written keys are deleted, cleanup stops. Transient HTTP statuses and per-key codes (`SlowDown`, `InternalError`, and the other 5xx/429 cases) are retried. Permanent `DeleteObjects` errors are counted and a sample is printed; they are not dropped. Cleanup still runs when some benchmark operations failed. It is not included in the measured duration, throughput, or latency.
+After `put` or `get` finishes, s3wrk deletes the keys that run actually wrote, in batches of 1000 (`POST /<bucket>?delete` with `Quiet=true`, `Content-MD5`, and the SHA-256 payload hash). A failed PUT is not a key: cleanup does not walk `0..attempted`, so a run of fast HTTP 503s deletes only the objects that landed. Those deletes run in parallel, default `--cleanup-concurrency` 32, spread across every `--host`, and reuse the HTTP connection pool. A short ListObjectsV2 probe runs at the same time and removes any older objects under this run's prefix (`{prefix}/{size}/{client-id}/`, or `{prefix}/{size}/` with `--client-id legacy`). When that span is a dense block of at most a few thousand shards, the list is parallel; a huge sparse index is paged from the objects that exist, not from the holes. If nothing remains after the written keys are deleted, cleanup stops. Transient HTTP statuses and per-key codes (`SlowDown`, `InternalError`, and the other 5xx/429 cases) are retried. Permanent `DeleteObjects` errors are counted and a sample is printed; they are not dropped. Cleanup still runs when some benchmark operations failed. It is not included in the measured duration, throughput, or latency.
 
-The benchmark summary is printed and flushed **before** cleanup starts, so a long delete does not hide the result. `--json` writes only that summary to stdout (one JSON document, no cleanup fields). Cleanup lines go to stderr afterward, for example `s3wrk: cleaned N objects from s3wrk-rustfs-bench/s3wrk/4096/ in 12.4s (0 failed)`. The process exits after cleanup. `--noclear` leaves the objects in place. A cleanup failure does not change the benchmark exit code.
+The benchmark summary is printed and flushed **before** cleanup starts, so a long delete does not hide the result. `--json` writes only that summary to stdout (one JSON document, no cleanup fields; an `--interval` series is a field of that document unless `--interval-file` is set). Cleanup lines go to stderr afterward, for example `s3wrk: cleaned N objects from s3wrk-rustfs-bench/s3wrk/4096/<client-id>/ in 12.4s (0 failed)`. The process exits after cleanup. `--noclear` leaves the objects in place. A cleanup failure does not change the benchmark exit code.
 
 `prepare` never deletes the working set it writes. `get --prepare` deletes the keys prepare successfully stored after the timed GET, unless `--noclear` is set. If some of those PUTs fail, the measured get cycles only the keys that were written. A standalone `get` deletes the objects listed under the prefix (the working set a previous prepare left there), so pass `--noclear` when a later run must see the same objects. It does not submit a delete for every index in `--objects` when those objects are absent.
 
@@ -148,21 +148,45 @@ COMMON=(
 
 `--objects` defaults to 3000. For `prepare`, `get`, and `get --prepare` that is the working-set size: prepare writes that many keys, and get reads that pool. With `--duration`, get cycles those keys for the full duration. Without `--duration`, get performs exactly that many reads. `get --prepare` measures reads of the keys prepare stored. If some of those PUTs fail, the timed get and the cleanup use that smaller set instead of the indexes that never landed. For `put`, `--objects` is an operation cap only when the flag is passed. A timed put runs for the whole `--duration` and is not stopped at 3000. A put with neither `--duration` nor `--objects` runs for 60 seconds, also with no object cap. A put with `--objects` and no `--duration` writes exactly that many objects, counting attempts; only the attempts that succeed are deleted afterward.
 
-Keys are `{prefix}/{size}/{index}` (`--prefix` defaults to `s3wrk`), so prepare and get must use the same prefix, size, and object count. Post-run cleanup deletes that `{prefix}/{size}/` prefix, not the whole bucket.
+Keys are `{prefix}/{size}/{client-id}/{index:016}` (`--prefix` defaults to `s3wrk`). The client id is generated unless `--client-id` is set, so prepare and a later get must be given the same id (and the same size and prefix). `get --prepare` is one process and already shares its id. Post-run cleanup deletes that client id's prefix, not the whole bucket and not another s3wrk process's keys.
+
+`--client-id legacy` restores `{prefix}/{size}/{index:016}`. Two processes using `legacy` (or the same explicit id) still overwrite and delete each other's objects. That layout is the one older s3wrk builds used.
 
 `--transport` is `rdma` or `http` (default `rdma`). It is accepted before the subcommand and on `put`, `get`, and `prepare`. `--warmup` runs unmeasured traffic before the timed/counted window starts (for example `--warmup 5s`). `--nixl-workers` (default `1`) and `--pthr-delay-us` (default `0`) tune the NIXL/UCX agent on RDMA runs. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
-A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under `{prefix}/{size}/` after `put` and `get`. Do not point s3wrk at a bucket whose other keys share that prefix, unless `--noclear` is set.
+A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under this run's prefix after `put` and `get`. With the generated or explicit client id that prefix is `{prefix}/{size}/{client-id}/`. With `--client-id legacy` it is still `{prefix}/{size}/`. Do not point a legacy run at a bucket whose other keys share that prefix, unless `--noclear` is set.
+
+## Verification, latency, intervals, and payload
+
+These flags are off, or keep today's bytes, unless you set them. The timed section is still the request itself.
+
+`--verify` stamps each object from its key on PUT, poisons the destination before a GET (outside the timer), and compares after the GET returns. It works for RDMA and HTTP. A mismatch counts as a failed operation and as `verify failures`, and the process exits 2 even if other operations succeeded. Prepare and get must both be run with `--verify` (and the same `--dedupable` / `--compressibility`) or the comparison is against a different image. Verify rewrites the whole object before the timer, so it lowers how fast the next request can be issued. HTTP GET also copies the body into a buffer so the compare has something to read; RDMA compares the registered window in place. The default run does neither.
+
+Latency is a per-worker HdrHistogram (1 ns to 1 hour, 3 significant figures), merged when the run ends. The summary reports min, mean, p50, p90, p99, p99.9, and max, in text and in `--json` (`p99.9_ms`). HTTP GET also records time-to-first-byte in a `ttfb` line and JSON object. RDMA does not: the object moves out of band and the HTTP body stays empty. Samples outside the histogram range are clamped.
+
+`--interval 1s` records ops, errors, verify failures, MiB/s, p50, and p99 for each interval that had a completion. Idle gaps are omitted. `--interval-format csv` (the default) or `jsonl` selects the layout. `--interval-file path` writes that file; `-` or omitting it prints the series on stdout before the text summary. With `--json` and no file, the series is the `intervals` array in the summary so stdout stays one JSON document. `--interval-trim N` adds a `steady_state` object that drops N intervals from each end and merges the histograms of what remains, so the first and last buckets (warmup and tail) are not the whole story. The interval histogram is coarser (2 significant figures, up to 60 s) so a long series stays small.
+
+`--dedupable=false` writes the object index and the block offset into the first 16 bytes of each 4 KiB block. The rest of the block stays the template filled at startup, and the stamp runs before the timer. HTTP then copies that buffer into the request body, because one refcounted `Bytes` cannot hold a different object per request. RDMA stamps the registered window in place and does not copy. The default `--dedupable=true` is still one shared buffer, identical for every object.
+
+`--compressibility 50` zeros the first 50% of each 4 KiB block once, when the template is built. Omit the flag to keep the historical incompressible paint. `0` is that same paint. The template is shared across objects unless `--verify` or `--dedupable=false` also rewrites per object. `--verify` implies unique bytes, so that run is not dedupable even when `--dedupable` stays true.
+
+```bash
+./target/release/s3wrk put "${COMMON[@]}" --obj.size 4MiB \
+  --client-id node-a --interval 1s --interval-file put.csv --interval-trim 1
+
+./target/release/s3wrk get --prepare "${COMMON[@]}" --obj.size 4MiB \
+  --objects 1024 --client-id node-a --verify --dedupable=false --transport http
+```
 
 ## Summary and exit codes
 
-A finished run prints the transport (`rdma` or `http`), operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), throughput in MiB/s or GiB/s, objects/s, and latency p50/p90/p99/max. JSON includes `"transport": "rdma"` or `"transport": "http"` in addition to the existing fields. RDMA receipt counters are still printed; they stay at zero for HTTP.
+A finished run prints the transport (`rdma` or `http`), client id, operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), verify failures, throughput in MiB/s or GiB/s, objects/s, and latency min/mean/p50/p90/p99/p99.9/max. JSON includes `"transport"` and `"client_id"`. RDMA receipt counters are still printed; they stay at zero for HTTP. HTTP GET adds a `ttfb` block when any response carried a body byte.
 
 | Exit | When |
 |---|---|
-| 0 | RDMA: at least one operation succeeded with an RDMA receipt, and no 2xx omitted `x-amz-rdma-reply`. HTTP: at least one transfer succeeded. Individual failures are still counted in the summary. |
+| 0 | RDMA: at least one operation succeeded with an RDMA receipt, no 2xx omitted `x-amz-rdma-reply`, and no payload verification failed. HTTP: at least one transfer succeeded and no payload verification failed. Individual transport failures are still counted in the summary. |
 | 1 | Usage error, stub build or NIXL init failure (`--transport rdma` only), or the bucket could not be created. No benchmark traffic was sent. |
-| 2 | RDMA: the run finished with no successful operation, no RDMA receipt, or any 2xx response omitted `x-amz-rdma-reply`. HTTP: the run finished with no successful transfer. HTTP does not use the receipt rule. |
+| 2 | RDMA: the run finished with no successful operation, no RDMA receipt, any 2xx response omitted `x-amz-rdma-reply`, or any `--verify` mismatch. HTTP: the run finished with no successful transfer, or any `--verify` mismatch. HTTP does not use the receipt rule. |
 
 ## Tests
 
