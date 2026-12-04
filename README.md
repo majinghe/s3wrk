@@ -40,6 +40,25 @@ Addressing is path-style. `--host` takes node data IPs (repeat the flag or separ
 
 The [Run](#run) section has the matching commands. Add `--transport http` to any of them. `cargo build` without `--features nixl` can run that mode. `--transport rdma` on that binary still exits 1 before it opens a socket.
 
+## Release binaries
+
+Pushing a `v*` tag runs `.github/workflows/release.yml` when the tag matches `version` in `Cargo.toml` (`v0.0.1` for `0.0.1`). Re-running that workflow with the same tag selected publishes again. The runner is `ubuntu-24.04` and the target is `x86_64-unknown-linux-gnu`. That image ships glibc 2.39, the libc on the Ubuntu 24.04 lab hosts, and the workflow fails if the binary needs a newer glibc. NIXL and UCX are glibc shared libraries; the RDMA build uses that libc.
+
+The job publishes three assets:
+
+- `s3wrk-<version>-x86_64-linux.zip` — `s3wrk`, this README, and `LICENSE`, in a directory of the same name
+- `s3wrk_<version>_amd64.deb` — installs the binary at `/usr/bin/s3wrk`
+- `SHA256SUMS` — SHA-256 checksums of the zip and the deb
+
+That binary is the default build, compiled without `--features nixl`. `--transport http` runs on the lab hosts. `--transport rdma` exits 1 before it opens a socket. The GitHub runner has no NIXL 1.5.2 or UCX install, and the `nixl` feature links `libnixl.so` and the UCX plugin from a local prefix. Build the RDMA binary on the machine that has those libraries. `scripts/build.sh` is that build; the next section is the environment it expects.
+
+After this workflow is on the default branch, cut 0.0.1 with:
+
+```bash
+git tag v0.0.1
+git push origin v0.0.1
+```
+
 ## Build on Linux
 
 Build against NIXL 1.5.2 and UCX. You need a current stable Rust (1.88 or newer; the NIXL bindings want 1.89), `g++`, and `libclang` (bindgen). The NIXL crate is the same `nixl-sys` revision RustFS links, pinned in `Cargo.toml`.
