@@ -37,6 +37,10 @@ pub enum Outcome {
         had_receipt: bool,
         reason: String,
     },
+    /// The transfer completed, then `--verify` rejected the object bytes.
+    /// Counted separately from a transport failure. `had_receipt` is true
+    /// only when the RDMA reply itself was valid.
+    VerifyMismatch { had_receipt: bool },
 }
 
 impl Outcome {
@@ -48,8 +52,14 @@ impl Outcome {
         match self {
             Self::Success { .. } => true,
             Self::Http { .. } | Self::MissingReply { .. } => false,
-            Self::Rejected { had_receipt, .. } => *had_receipt,
+            Self::Rejected { had_receipt, .. } | Self::VerifyMismatch { had_receipt } => {
+                *had_receipt
+            }
         }
+    }
+
+    pub fn is_verify_mismatch(&self) -> bool {
+        matches!(self, Self::VerifyMismatch { .. })
     }
 
     pub fn is_missing_reply(&self) -> bool {
