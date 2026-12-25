@@ -32,7 +32,13 @@ Each worker maps host memory with mmap and registers it with `cuMemObjGetDescrip
 
 The same receipt rule applies: success needs `x-amz-rdma-reply` and `x-amz-rdma-bytes-transferred`. A 2xx without `x-amz-rdma-reply` is a failed operation, never a successful HTTP fallback.
 
-A token is released, and the window reused, only after a confirmed RDMA receipt or when the request never left the client. A timeout, a missing receipt, or any other uncertain result keeps the token and the registered window until the process exits. That worker stops issuing further transfers.
+A token is released only after a confirmed RDMA receipt or when the request never left the client. After submission, a timeout, a body read error, a missing or inconsistent receipt, or even a 503 without proof of completion quarantines the window until process exit. A failed token release also quarantines it. NIXL likewise retires uncertain windows and retains the underlying registered slab. A local signing/build failure does not cost a worker if any acquired token is successfully released.
+
+By default the affected worker stops. With `--rdma-backend cuobject --cuobject-spares 2`, two extra windows are registered before traffic starts. A worker takes one unused spare after quarantine and moves to the **next** operation, never retrying the failed one. The pool is shared across workers and `get --prepare` phases; it never grows. Budget `(concurrent + spares) × window size` in registered host memory. The default is zero, and other transports reject nonzero spares.
+
+Text and JSON report `quarantined_windows`, `replacement_windows` and `active_workers_end` (worker slots still usable, not requests in flight). These are phase-wide, including warmup and late completions. For `get --prepare`, any prepare losses are logged on stderr; the final GET starts with surviving windows. A shortened run or reduced worker count is not a full-concurrency result.
+
+Check all three counters: replacement can restore the original worker count after a disruption. Unlike earlier builds, a NIXL worker stops on the first uncertain exchange (including a 503), with no replacement. A cuObject reply header alone no longer permits reuse when the status, byte count or body contradicts it. Do not compare these runs directly with older runs that continued issuing requests.
 
 A RustFS server built with both `nixl` and `cuobject` lets NIXL take precedence. cuObject tests need a server built with `--features cuobject` and `RUSTFS_CUOBJECT_ENABLE=true`. Do not expect a dual-feature NIXL server to honour `x-amz-rdma-token`.
 
@@ -214,6 +220,14 @@ These flags are off, or keep today's bytes, unless you set them. The timed secti
 
 Latency is a per-worker HdrHistogram (1 ns to 1 hour, 3 significant figures), merged when the run ends. The summary reports min, mean, p50, p90, p99, p99.9, and max, in text and in `--json` (`p99.9_ms`). HTTP GET also records time-to-first-byte in a `ttfb` line and JSON object. RDMA does not: the object moves out of band and the HTTP body stays empty. Samples outside the histogram range are clamped.
 
+`latency` still spans request execution through response EOF, excluding signing, token operations and verification. Successful measured requests also populate these stage histograms (2 significant figures, milliseconds in JSON; absent without samples):
+
+* `response_headers`: execution until the response headers are available. This can include connection setup, HTTP upload, server scheduling, storage and RDMA work. It is **not** a pure control-plane RTT or DMA timer.
+* `response_drain`: headers to EOF, including reading the payload for HTTP GET. It is usually small for empty RDMA responses. Individual request stages sum to latency; percentiles need not add up.
+* `token_acquire` and `token_release`: cuObject only, including SDK work and any lock wait. The SDK client remains serialized; these numbers alone cannot isolate contention.
+
+For an A/B comparison, use release builds and the same node IPs, client placement, payload flags, TLS, working set and cache state. Prepare once per size, then run GET with the same `--client-id`, `--objects` and `--noclear`. Compare PUT separately on fresh prefixes. Sweep `--obj.size` 1MiB/4MiB/64MiB and `--concurrent` 1/4/16/64 with `--warmup 10s --duration 60s --interval 1s --json`. Alternate HTTP and RDMA order and repeat each point. Compare successful MiB/s, p99, errors, receipts, worker loss and CPU per GiB. Check mlx5 RDMA byte counters and disk utilization on both sides. Less client CPU need not mean higher throughput when storage, erasure coding, inter-node traffic or the link is already saturated.
+
 `--interval 1s` records ops, errors, verify failures, MiB/s, p50, and p99 for each interval that had a completion. Idle gaps are omitted. `--interval-format csv` (the default) or `jsonl` selects the layout. `--interval-file path` writes that file; `-` or omitting it prints the series on stdout before the text summary. With `--json` and no file, the series is the `intervals` array in the summary so stdout stays one JSON document. `--interval-trim N` adds a `steady_state` object that drops N intervals from each end and merges the histograms of what remains, so the first and last buckets (warmup and tail) are not the whole story. The interval histogram is coarser (2 significant figures, up to 60 s) so a long series stays small.
 
 `--dedupable=false` writes the object index and the block offset into the first 16 bytes of each 4 KiB block. The rest of the block stays the template filled at startup, and the stamp runs before the timer. HTTP then copies that buffer into the request body, because one refcounted `Bytes` cannot hold a different object per request. RDMA stamps the registered window in place and does not copy. The default `--dedupable=true` is still one shared buffer, identical for every object.
@@ -231,6 +245,10 @@ Latency is a per-worker HdrHistogram (1 ns to 1 hour, 3 significant figures), me
 ## Summary and exit codes
 
 A finished run prints the transport (`rdma` or `http`), the RDMA backend (`nixl` or `cuobject`, or `-` for HTTP), client id, operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), verify failures, throughput in MiB/s or GiB/s, objects/s, and latency min/mean/p50/p90/p99/p99.9/max. JSON includes `"transport"`, `"client_id"`, and `"rdma_backend"` on RDMA runs. RDMA receipt counters are still printed; they stay at zero for HTTP. HTTP GET adds a `ttfb` block when any response carried a body byte.
+
+The stage histograms in text and JSON cover **successful measured requests only** (`successful_ops`). They cannot show time spent in failed requests. Check `failed_ops` and window losses alongside percentiles. A worker join failure adds one error; the lost worker's local samples cannot be recovered.
+
+`duration_secs` ends at the last worker finish or the measurement deadline, whichever comes first. Unlike earlier builds, count-limited runs exclude final aggregation after workers finish, so short runs can show slightly higher throughput. Per-request `latency` is unchanged.
 
 | Exit | When |
 |---|---|

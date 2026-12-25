@@ -44,8 +44,11 @@ fn run_nixl(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
 }
 
 fn run_cuobject(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
-    let mut engine = s3wrk::engine::open_cuobject(invocation.concurrent, invocation.window)
-        .map_err(|err| err.to_string())?;
+    let mut engine = s3wrk::engine::open_cuobject(
+        invocation.concurrent + invocation.cuobject_spares,
+        invocation.window,
+    )
+    .map_err(|err| err.to_string())?;
     let parts = engine.runtime();
     let runtime = tokio_runtime()?;
     let code = runtime.block_on(s3wrk::bench::run(parts, invocation));

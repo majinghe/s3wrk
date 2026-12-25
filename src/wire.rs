@@ -178,7 +178,7 @@ pub fn classify_http(status: u16, body_len: u64, put: bool, expected_bytes: u64)
     }
 }
 
-fn single(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, String> {
     let mut values = headers.get_all(name).iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -189,10 +189,9 @@ fn single(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
     header_string(first).map(Some)
 }
 
-fn header_string(value: &HeaderValue) -> Result<String, String> {
+fn header_string(value: &HeaderValue) -> Result<&str, String> {
     value
         .to_str()
-        .map(|text| text.to_string())
         .map_err(|_| "response header is not ASCII".into())
 }
 

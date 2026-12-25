@@ -6,7 +6,7 @@
 //! each transfer. `--transport http` sends one pre-allocated buffer in the
 //! request body and does not open a NIXL agent or a cuObject client.
 
-use crate::cli::{object_key, Invocation, Op, RdmaBackend, Transport};
+use crate::cli::{object_prefix, Invocation, Op, RdmaBackend, Transport};
 use crate::engine::{self, PayloadSpec, RuntimeParts, Window};
 use crate::sigv4::{self, Signer};
 use crate::stats::{self, IntervalBucket, Tally};
@@ -14,6 +14,7 @@ use crate::wire::{self, Outcome};
 use bytes::Bytes;
 use hdrhistogram::Histogram;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,10 +34,11 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
             return 1;
         }
     };
-    if parts.windows.len() != invocation.concurrent {
+    let expected = invocation.concurrent + invocation.cuobject_spares;
+    if parts.windows.len() != expected {
         eprintln!(
             "s3wrk: expected {} registered windows, found {}",
-            invocation.concurrent,
+            expected,
             parts.windows.len()
         );
         return 1;
@@ -181,7 +183,9 @@ async fn drive(
     // A pure GET with the default payload never reads the template. Verify
     // and a non-dedupable or compressible PUT do.
     let will_put = invocation.op != Op::Get || invocation.prepare_first;
-    let need_template = will_put || spec.needs_per_object() || !spec.matches_startup_paint();
+    let need_template = spec.verify
+        || (will_put
+            && (!mode_is_rdma(&mode) || spec.needs_per_object() || !spec.matches_startup_paint()));
     let template = if need_template && object_len > 0 {
         template_bytes(spec, object_len)
     } else {
@@ -485,7 +489,7 @@ async fn phase(
     client: &reqwest::Client,
     mode: &Mode,
     payload: &PreparedPayload,
-    windows: Vec<Window>,
+    mut windows: Vec<Window>,
     spec: Phase,
 ) -> (i32, Vec<Window>, stats::Report, Vec<u64>) {
     let started = Instant::now();
@@ -501,14 +505,20 @@ async fn phase(
         .collect();
     let object_len = usize::try_from(invocation.object_size).unwrap_or(0);
     let record_ttfb = !spec.put && matches!(mode, Mode::Http { .. });
+    let spares = windows.split_off(invocation.concurrent.min(windows.len()));
+    let spare_count = spares.len();
     let shared = Arc::new(Shared {
         endpoints,
         access_key: invocation.access_key.clone(),
         secret_key: invocation.secret_key.clone(),
         region: invocation.region.clone(),
         bucket: invocation.bucket.clone(),
-        prefix: invocation.prefix.clone(),
-        client_key: invocation.client_id.as_key_component().map(str::to_string),
+        key_prefix: object_prefix(
+            &invocation.prefix,
+            invocation.object_size,
+            invocation.client_id.as_key_component(),
+        ),
+        track_created: invocation.clears_objects() || invocation.prepare_first,
         object_size: invocation.object_size,
         object_len,
         object_size_str: invocation.object_size.to_string(),
@@ -526,12 +536,7 @@ async fn phase(
         record_ttfb,
         issued: AtomicU64::new(0),
         measured_issued: AtomicU64::new(0),
-        successful: AtomicU64::new(0),
-        failed: AtomicU64::new(0),
-        missing_reply: AtomicU64::new(0),
-        missing_reply_2xx: AtomicU64::new(0),
-        rdma_receipts: AtomicU64::new(0),
-        verify_failures: AtomicU64::new(0),
+        spares: Mutex::new(spares),
         errors: Mutex::new(Vec::new()),
         intervals: Mutex::new(BTreeMap::new()),
     });
@@ -550,9 +555,19 @@ async fn phase(
     let mut latency = stats::latency_histogram();
     let mut ttfb = stats::latency_histogram();
     let mut saw_ttfb = false;
+    let mut tally = Tally::default();
+    let mut stages = Stages::default();
+    let mut active = 0;
+    let mut quarantined = 0;
+    let mut finished = started;
     for join in joins {
         match join.await {
             Ok(done) => {
+                finished = finished.max(done.finished);
+                tally.merge(done.tally);
+                stages.merge(done.stages);
+                active += usize::from(done.active);
+                quarantined += done.quarantined;
                 if let Some(window) = done.window {
                     windows.push(window);
                 }
@@ -566,10 +581,17 @@ async fn phase(
                     saw_ttfb = true;
                 }
             }
-            Err(err) => eprintln!("s3wrk: worker stopped: {err}"),
+            Err(err) => {
+                finished = Instant::now();
+                tally.account_transport_error();
+                eprintln!("s3wrk: worker stopped: {err}");
+            }
         }
     }
-    let finished = Instant::now();
+    let mut spares = shared.spares.lock().unwrap_or_else(|err| err.into_inner());
+    let replacements = spare_count - spares.len();
+    windows.append(&mut spares);
+    drop(spares);
     // Freeze the measured interval at `deadline` so a slow tail request that
     // finishes after the timed window cannot dilute steady-state throughput.
     let effective_end = match deadline {
@@ -577,7 +599,6 @@ async fn phase(
         None => finished,
     };
     let elapsed = effective_end.saturating_duration_since(measure_start);
-    let tally = shared.tally();
     {
         let errors = shared.errors.lock().unwrap_or_else(|err| err.into_inner());
         for message in errors.iter() {
@@ -598,7 +619,7 @@ async fn phase(
     } else {
         (None, None)
     };
-    let report = stats::report(
+    let mut report = stats::report(
         spec.name,
         invocation.transport,
         invocation
@@ -615,10 +636,70 @@ async fn phase(
         steady,
         invocation.client_id.label(),
     );
+    report.active_workers_end = active;
+    report.quarantined_windows = quarantined;
+    report.replacement_windows = replacements;
+    if quarantined > 0 {
+        eprintln!("s3wrk: {}: {quarantined} quarantined windows, {replacements} replacements, {active} workers remaining", spec.name);
+    }
+    report.response_headers = stages.headers.as_ref().map(stats::latency_view);
+    report.response_drain = stages.drain.as_ref().map(stats::latency_view);
+    report.token_acquire = stages.acquire.as_ref().map(stats::latency_view);
+    report.token_release = stages.release.as_ref().map(stats::latency_view);
     (report.exit_code, windows, report, created)
 }
 
+#[derive(Default)]
+struct Stages {
+    headers: Option<Histogram<u64>>,
+    drain: Option<Histogram<u64>>,
+    acquire: Option<Histogram<u64>>,
+    release: Option<Histogram<u64>>,
+}
+
+impl Stages {
+    fn record(&mut self, transfer: &Transfer) {
+        fn sample(slot: &mut Option<Histogram<u64>>, ns: u64) {
+            let hist = slot.get_or_insert_with(|| {
+                Histogram::new_with_bounds(1, 3_600_000_000_000, 2).expect("stage histogram bounds")
+            });
+            stats::record_ns(hist, ns);
+        }
+        sample(&mut self.headers, transfer.headers_ns);
+        sample(
+            &mut self.drain,
+            transfer.elapsed_ns.saturating_sub(transfer.headers_ns),
+        );
+        if let Some((acquire, release)) = transfer.token_ns {
+            sample(&mut self.acquire, acquire);
+            sample(&mut self.release, release);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (slot, source) in [
+            (&mut self.headers, other.headers),
+            (&mut self.drain, other.drain),
+            (&mut self.acquire, other.acquire),
+            (&mut self.release, other.release),
+        ] {
+            if let Some(hist) = source {
+                if let Some(target) = slot {
+                    target.add(&hist).expect("stage histograms share bounds");
+                } else {
+                    *slot = Some(hist);
+                }
+            }
+        }
+    }
+}
+
 struct WorkerDone {
+    tally: Tally,
+    stages: Stages,
+    active: bool,
+    quarantined: usize,
+    finished: Instant,
     window: Option<Window>,
     created: Vec<u64>,
     latency: Histogram<u64>,
@@ -641,13 +722,18 @@ struct OpenInterval {
 struct Transfer {
     outcome: Outcome,
     elapsed_ns: u64,
+    headers_ns: u64,
+    token_ns: Option<(u64, u64)>,
     ttfb_ns: Option<u64>,
     completed: Instant,
-    /// cuObject: keep the token and window because DMA may still be in flight.
+    /// Keep the registered window because DMA may still be in flight.
     quarantine: bool,
 }
 
 async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
+    let mut tally = Tally::default();
+    let mut stages = Stages::default();
+    let mut quarantined = 0;
     // Local to the worker. Failures are not recorded, so a 503 storm does not
     // allocate an index per attempt. Only a successful PUT/prepare is a key.
     let mut created = Vec::new();
@@ -657,12 +743,12 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
     let mut open: Option<OpenInterval> = None;
     let mut signer = Signer::new(&shared.access_key, &shared.secret_key, &shared.region);
     let mut scratch = Scratch {
-        put: if shared.put && shared.spec.needs_per_object() {
+        put: if !mode_is_rdma(&shared.mode) && shared.put && shared.spec.needs_per_object() {
             shared.template.to_vec()
         } else {
             Vec::new()
         },
-        recv: if !shared.put && shared.verify {
+        recv: if !mode_is_rdma(&shared.mode) && !shared.put && shared.verify {
             vec![0u8; shared.object_len]
         } else {
             Vec::new()
@@ -672,11 +758,14 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
         (Mode::Rdma { .. }, Some(win)) => match wire::dram_buffer(win.addr(), shared.object_size) {
             Ok(buf) => Some(buf),
             Err(err) => {
-                let mut tally = Tally::default();
                 tally.account_transport_error();
-                shared.add_tally(&tally);
                 shared.push_error(err);
                 return WorkerDone {
+                    tally,
+                    stages,
+                    active: false,
+                    quarantined,
+                    finished: Instant::now(),
                     window,
                     created,
                     latency,
@@ -686,8 +775,14 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
         },
         (Mode::CuObject, Some(win)) if win.is_cuobject() => None,
         (Mode::CuObject, _) => {
+            tally.account_transport_error();
             shared.push_error("internal: cuObject worker is missing its window".into());
             return WorkerDone {
+                tally,
+                stages,
+                active: false,
+                quarantined,
+                finished: Instant::now(),
                 window,
                 created,
                 latency,
@@ -696,15 +791,12 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
         }
         _ => None,
     };
+    let mut key = shared.key_prefix.clone();
     while let Some(index) = shared.next_index() {
         let key_index = shared.keys.object_index(index);
         let endpoint = &shared.endpoints[index as usize % shared.endpoints.len()];
-        let key = object_key(
-            &shared.prefix,
-            shared.object_size,
-            shared.client_key.as_deref(),
-            key_index,
-        );
+        key.truncate(shared.key_prefix.len());
+        write!(key, "{key_index:016}").expect("write object index to String");
         match execute(
             &shared,
             &mut signer,
@@ -720,18 +812,29 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
             Ok(transfer) => {
                 if transfer.quarantine {
                     if let Some(held) = window.take() {
-                        held.quarantine_cuobject();
+                        held.quarantine();
                     }
                     shared.push_error(format!(
-                        "{} {} {key}: cuObject token kept after an uncertain transfer",
+                        "{} {} {key}: RDMA window kept after an uncertain transfer",
                         if shared.put { "PUT" } else { "GET" },
                         endpoint.origin,
                     ));
                 }
-                if shared.put && transfer.outcome.is_success() {
+                if shared.track_created && shared.put && transfer.outcome.is_success() {
                     created.push(key_index);
                 }
                 if shared.in_measurement_window(transfer.completed) {
+                    tally.account_outcome(&transfer.outcome);
+                    if transfer.outcome.is_success() {
+                        stages.record(&transfer);
+                    } else {
+                        shared.push_error(format!(
+                            "{} {} {key}: {}",
+                            if shared.put { "PUT" } else { "GET" },
+                            endpoint.origin,
+                            outcome_message(&transfer.outcome)
+                        ));
+                    }
                     note_sample(
                         &shared,
                         &mut latency,
@@ -742,19 +845,16 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
                         transfer.ttfb_ns,
                         transfer.completed,
                     );
-                    shared.record(transfer.outcome, &endpoint.origin, &key);
                 }
             }
             Err((err, completed_at)) => {
                 if window.as_ref().is_some_and(Window::cuobject_has_token) {
                     if let Some(held) = window.take() {
-                        held.quarantine_cuobject();
+                        held.quarantine();
                     }
                 }
                 if shared.in_measurement_window(completed_at) {
-                    let mut tally = Tally::default();
                     tally.account_transport_error();
-                    shared.add_tally(&tally);
                     note_sample(
                         &shared,
                         &mut latency,
@@ -777,23 +877,32 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
                 }
             }
         }
-        if stop_after_quarantine(&window) && matches!(shared.mode, Mode::CuObject) {
-            break;
+        if window.is_none() && mode_is_rdma(&shared.mode) {
+            quarantined += 1;
+            window = shared
+                .spares
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .pop();
+            if window.is_none() {
+                break;
+            }
         }
     }
     if let Some(slot) = open.take() {
         shared.merge_interval(slot.index, slot.bucket);
     }
     WorkerDone {
+        tally,
+        stages,
+        active: window.is_some() || !mode_is_rdma(&shared.mode),
+        quarantined,
+        finished: Instant::now(),
         window,
         created,
         latency,
         ttfb,
     }
-}
-
-fn stop_after_quarantine(window: &Option<Window>) -> bool {
-    window.is_none()
 }
 
 fn note_sample(
@@ -942,29 +1051,14 @@ async fn execute_rdma(
     let request = builder
         .build()
         .map_err(|err| (err.to_string(), Instant::now()))?;
-    let started = Instant::now();
-    let response = shared
-        .client
-        .execute(request)
-        .await
-        .map_err(|err| (err.to_string(), Instant::now()))?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let mut body_len = 0u64;
-    let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| (err.to_string(), Instant::now()))?
-    {
-        body_len += chunk.len() as u64;
-    }
-    let completed = Instant::now();
-    let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
-    let mut outcome = wire::classify(status, &headers, body_len, 200, shared.object_size);
+    let mut transfer = rdma_exchange(shared, request).await.inspect_err(|_| {
+        if let Some(held) = window.take() {
+            held.quarantine();
+        }
+    })?;
     // The compare is after the timer. A window the server never wrote is
     // still the poison pattern and fails here.
-    if shared.verify && !shared.put && outcome.is_success() {
+    if shared.verify && !shared.put && transfer.outcome.is_success() {
         let matched = window.as_mut().is_some_and(|win| {
             engine::contents_match(
                 win.bytes_mut(shared.object_len),
@@ -974,18 +1068,18 @@ async fn execute_rdma(
             )
         });
         if !matched {
-            outcome = Outcome::VerifyMismatch {
-                had_receipt: outcome.had_receipt(),
-            };
+            transfer.outcome = Outcome::VerifyMismatch { had_receipt: true };
         }
     }
-    Ok(Transfer {
-        outcome,
-        elapsed_ns,
-        ttfb_ns: None,
-        completed,
-        quarantine: false,
-    })
+    Ok(transfer)
+}
+
+fn unsent_error(win: &mut Window, message: String) -> (String, Instant) {
+    let message = match win.release_cuobject_token() {
+        Ok(()) => message,
+        Err(err) => format!("{message}; token release failed: {err}"),
+    };
+    (message, Instant::now())
 }
 
 async fn execute_cuobject(
@@ -1012,9 +1106,13 @@ async fn execute_cuobject(
     } else if !shared.put && shared.verify {
         engine::poison_payload(win.bytes_mut(shared.object_len));
     }
-    let token = win
-        .acquire_cuobject_token(shared.put, shared.object_len)
-        .map_err(|err| (err, Instant::now()))?;
+    let acquiring = Instant::now();
+    let token = match win.acquire_cuobject_token(shared.put, shared.object_len) {
+        Ok(token) => token,
+        Err(err) if win.cuobject_has_token() => return Err(unsent_error(win, err)),
+        Err(err) => return Err((err, Instant::now())),
+    };
+    let acquire_ns = acquiring.elapsed().as_nanos() as u64;
     let uri = sigv4::object_uri(&shared.bucket, key);
     let url = format!("{}{uri}", endpoint.origin);
     let put_headers = [
@@ -1037,10 +1135,7 @@ async fn execute_cuobject(
         None,
     ) {
         Ok(signed) => signed,
-        Err(err) => {
-            let _ = win.release_cuobject_token();
-            return Err((err, Instant::now()));
-        }
+        Err(err) => return Err(unsent_error(win, err)),
     };
 
     let method = if shared.put {
@@ -1061,21 +1156,43 @@ async fn execute_cuobject(
     }
     let request = match builder.build() {
         Ok(request) => request,
-        Err(err) => {
-            let _ = win.release_cuobject_token();
-            return Err((err.to_string(), Instant::now()));
-        }
+        Err(err) => return Err(unsent_error(win, err.to_string())),
     };
+    let mut transfer = rdma_exchange(shared, request).await?;
+    if crate::cuobject::token_may_release(true, !transfer.quarantine) {
+        let releasing = Instant::now();
+        win.release_cuobject_token()
+            .map_err(|err| (err, Instant::now()))?;
+        transfer.token_ns = Some((acquire_ns, releasing.elapsed().as_nanos() as u64));
+        if shared.verify
+            && !shared.put
+            && !engine::contents_match(
+                win.bytes_mut(shared.object_len),
+                &shared.template,
+                shared.spec,
+                key_index,
+            )
+        {
+            transfer.outcome = Outcome::VerifyMismatch { had_receipt: true };
+        }
+    }
+    Ok(transfer)
+}
+
+async fn rdma_exchange(
+    shared: &Shared,
+    request: reqwest::Request,
+) -> Result<Transfer, (String, Instant)> {
     let started = Instant::now();
     let response = match shared.client.execute(request).await {
         Ok(response) => response,
         Err(err) => {
-            // The request may have reached the server. Keep the token.
+            // The request may have reached the server. Keep the window.
             return Err((err.to_string(), Instant::now()));
         }
     };
+    let headers_ns = started.elapsed().as_nanos() as u64;
     let status = response.status().as_u16();
-    let headers = response.headers().clone();
     let mut body_len = 0u64;
     let mut response = response;
     loop {
@@ -1087,32 +1204,23 @@ async fn execute_cuobject(
     }
     let completed = Instant::now();
     let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
-    let mut outcome = wire::classify(status, &headers, body_len, 200, shared.object_size);
-    let release = crate::cuobject::token_may_release(true, outcome.had_receipt());
-    if release {
-        if let Err(err) = win.release_cuobject_token() {
-            return Err((err, Instant::now()));
-        }
-        if shared.verify && !shared.put && outcome.is_success() {
-            let matched = engine::contents_match(
-                win.bytes_mut(shared.object_len),
-                &shared.template,
-                shared.spec,
-                key_index,
-            );
-            if !matched {
-                outcome = Outcome::VerifyMismatch {
-                    had_receipt: outcome.had_receipt(),
-                };
-            }
-        }
-    }
+    let outcome = wire::classify(
+        status,
+        response.headers(),
+        body_len,
+        200,
+        shared.object_size,
+    );
+    // A malformed or contradictory receipt counts as present, not proof of completion.
+    let quarantine = !outcome.is_success();
     Ok(Transfer {
         outcome,
         elapsed_ns,
+        headers_ns,
+        token_ns: None,
         ttfb_ns: None,
         completed,
-        quarantine: !release,
+        quarantine,
     })
 }
 
@@ -1210,6 +1318,7 @@ async fn execute_http(
         .execute(request)
         .await
         .map_err(|err| (err.to_string(), Instant::now()))?;
+    let headers_ns = started.elapsed().as_nanos() as u64;
     let status = response.status().as_u16();
     // Stream-drain the body chunk by chunk so the transfer is end-to-end and
     // the length is real without allocating a full 64 MiB buffer per GET.
@@ -1246,6 +1355,8 @@ async fn execute_http(
     Ok(Transfer {
         outcome,
         elapsed_ns,
+        headers_ns,
+        token_ns: None,
         ttfb_ns,
         completed,
         quarantine: false,
@@ -1305,8 +1416,8 @@ struct Shared {
     secret_key: String,
     region: String,
     bucket: String,
-    prefix: String,
-    client_key: Option<String>,
+    key_prefix: String,
+    track_created: bool,
     object_size: u64,
     object_len: usize,
     object_size_str: String,
@@ -1324,12 +1435,7 @@ struct Shared {
     record_ttfb: bool,
     issued: AtomicU64,
     measured_issued: AtomicU64,
-    successful: AtomicU64,
-    failed: AtomicU64,
-    missing_reply: AtomicU64,
-    missing_reply_2xx: AtomicU64,
-    rdma_receipts: AtomicU64,
-    verify_failures: AtomicU64,
+    spares: Mutex<Vec<Window>>,
     errors: Mutex<Vec<String>>,
     intervals: Mutex<BTreeMap<u64, IntervalBucket>>,
 }
@@ -1368,33 +1474,6 @@ impl Shared {
         Some(self.issued.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn record(&self, outcome: Outcome, origin: &str, key: &str) {
-        let mut tally = Tally::default();
-        tally.account_outcome(&outcome);
-        if !outcome.is_success() {
-            self.push_error(format!(
-                "{} {origin} {key}: {}",
-                if self.put { "PUT" } else { "GET" },
-                outcome_message(&outcome)
-            ));
-        }
-        self.add_tally(&tally);
-    }
-
-    fn add_tally(&self, tally: &Tally) {
-        self.successful
-            .fetch_add(tally.successful, Ordering::Relaxed);
-        self.failed.fetch_add(tally.failed, Ordering::Relaxed);
-        self.missing_reply
-            .fetch_add(tally.missing_reply, Ordering::Relaxed);
-        self.missing_reply_2xx
-            .fetch_add(tally.missing_reply_2xx, Ordering::Relaxed);
-        self.rdma_receipts
-            .fetch_add(tally.rdma_receipts, Ordering::Relaxed);
-        self.verify_failures
-            .fetch_add(tally.verify_failures, Ordering::Relaxed);
-    }
-
     fn merge_interval(&self, index: u64, bucket: IntervalBucket) {
         let mut map = self.intervals.lock().unwrap_or_else(|err| err.into_inner());
         match map.entry(index) {
@@ -1413,17 +1492,6 @@ impl Shared {
             errors.push(message);
         } else if errors.len() == 8 {
             errors.push("further errors omitted".to_string());
-        }
-    }
-
-    fn tally(&self) -> Tally {
-        Tally {
-            successful: self.successful.load(Ordering::Relaxed),
-            failed: self.failed.load(Ordering::Relaxed),
-            missing_reply: self.missing_reply.load(Ordering::Relaxed),
-            missing_reply_2xx: self.missing_reply_2xx.load(Ordering::Relaxed),
-            rdma_receipts: self.rdma_receipts.load(Ordering::Relaxed),
-            verify_failures: self.verify_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -1459,7 +1527,7 @@ fn http_client(invocation: &Invocation) -> Result<reqwest::Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{Endpoint, Scheme};
+    use crate::cli::{object_key, Endpoint, Scheme};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1997,8 +2065,8 @@ mod tests {
             secret_key: String::new(),
             region: "us-east-1".into(),
             bucket: "bench".into(),
-            prefix: "s3wrk".into(),
-            client_key: None,
+            key_prefix: "s3wrk/64/".into(),
+            track_created: false,
             object_size: 64,
             object_len: 64,
             object_size_str: "64".into(),
@@ -2018,12 +2086,7 @@ mod tests {
             record_ttfb: false,
             issued: AtomicU64::new(0),
             measured_issued: AtomicU64::new(0),
-            successful: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            missing_reply: AtomicU64::new(0),
-            missing_reply_2xx: AtomicU64::new(0),
-            rdma_receipts: AtomicU64::new(0),
-            verify_failures: AtomicU64::new(0),
+            spares: Mutex::new(Vec::new()),
             errors: Mutex::new(Vec::new()),
             intervals: Mutex::new(BTreeMap::new()),
         };
@@ -2050,9 +2113,167 @@ mod tests {
 
     async fn run_fake_cuobject(inv: Invocation) -> i32 {
         let mut engine =
-            crate::engine::open_fake_cuobject(inv.concurrent, inv.window).expect("fake cuObject");
+            crate::engine::open_fake_cuobject(inv.concurrent + inv.cuobject_spares, inv.window)
+                .expect("fake cuObject");
         let parts = engine.runtime();
         crate::bench::run(parts, inv).await
+    }
+
+    #[cfg(not(all(feature = "nixl", target_os = "linux")))]
+    #[tokio::test]
+    async fn nixl_503_retires_worker_before_the_next_request() {
+        let mock = Arc::new(Mock::failing_puts(64, 0, &[1]));
+        let port = spawn(&mock).await;
+        let inv = rdma_inv(&[port], Op::Put, 64, 2, 1, RdmaBackend::Nixl);
+        let mode = Mode::Rdma {
+            agent_name: "test-agent".into(),
+            metadata_b64: "dGVzdA==".into(),
+        };
+        let (code, returned, report, _) =
+            test_put_phase(&inv, mode, vec![Window::fake_nixl(64)]).await;
+        let puts = object_hits(&mock.hits(), "PUT");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(path_index(&puts[0].path), Some(0));
+        assert!(header(&puts[0], wire::NIXL_BUFFER_HEADER).is_some());
+        assert_eq!(code, 2);
+        assert!(returned.is_empty());
+        assert_eq!((report.failed_ops, report.missing_reply), (1, 1));
+        assert_eq!(report.quarantined_windows, 1);
+        assert_eq!(report.replacement_windows, 0);
+        assert_eq!(report.active_workers_end, 0);
+        assert!(report.response_headers.is_none());
+    }
+
+    #[tokio::test]
+    async fn spare_replaces_uncertain_window_without_retrying_failed_key() {
+        let bad = Arc::new(Mock::failing_puts(64, 0, &[]));
+        let good = Arc::new(Mock::rdma(64));
+        let ports = [spawn(&bad).await, spawn(&good).await];
+        let mut inv = rdma_inv(&ports, Op::Put, 64, 4, 1, RdmaBackend::Cuobject);
+        inv.cuobject_spares = 1;
+        let windows = engine::open_fake_cuobject(2, 64).unwrap().runtime().windows;
+        let (_, returned, report, _) = test_put_phase(&inv, Mode::CuObject, windows).await;
+        assert!(returned.is_empty());
+        assert_eq!(report.quarantined_windows, 2);
+        assert_eq!(report.replacement_windows, 1);
+        assert_eq!(report.active_workers_end, 0);
+        assert_eq!((report.successful_ops, report.failed_ops), (1, 2));
+        assert_eq!(report.missing_reply, 2);
+        assert_eq!(
+            path_index(&object_hits(&good.hits(), "PUT")[0].path),
+            Some(1)
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["token_acquire"]["mean_ms"].is_number());
+        assert!(json["token_release"]["mean_ms"].is_number());
+        assert!(stats::format_text(&report).contains("quarantined_windows: 2"));
+        assert!(
+            stats::format_text(&report).contains("stages: successful measured requests only (1)")
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_spares_survive_phase_boundary_without_adding_workers() {
+        let good = Arc::new(Mock::rdma(64));
+        let bad = Arc::new(Mock::rdma_missing_receipt(64));
+        let mut inv = rdma_inv(
+            &[spawn(&good).await],
+            Op::Put,
+            64,
+            2,
+            1,
+            RdmaBackend::Cuobject,
+        );
+        inv.cuobject_spares = 1;
+        let windows = engine::open_fake_cuobject(2, 64).unwrap().runtime().windows;
+        let (_, returned, report, _) = test_put_phase(&inv, Mode::CuObject, windows).await;
+        assert_eq!(report.active_workers_end, 1);
+        assert_eq!(returned.len(), 2);
+        inv.endpoints.insert(
+            0,
+            Endpoint {
+                scheme: Scheme::Http,
+                host: "127.0.0.1".into(),
+                port: spawn(&bad).await,
+            },
+        );
+        let (code, returned, report, _) = test_put_phase(&inv, Mode::CuObject, returned).await;
+        assert_eq!(code, 2);
+        assert_eq!(report.missing_reply_2xx, 1);
+        assert_eq!(report.successful_ops, 1);
+        assert_eq!(report.replacement_windows, 1);
+        assert_eq!(report.active_workers_end, 1);
+        assert_eq!(returned.len(), 1);
+        assert!(!returned[0].cuobject_has_token());
+    }
+
+    #[tokio::test]
+    async fn contradictory_receipt_retires_window_but_unsent_error_does_not() {
+        let mock = Arc::new(Mock::rdma(63));
+        let port = spawn(&mock).await;
+        let mut inv = rdma_inv(&[port], Op::Put, 64, 2, 1, RdmaBackend::Cuobject);
+        let windows = engine::open_fake_cuobject(1, 64).unwrap().runtime().windows;
+        inv.access_key.push('\n');
+        let (_, returned, report, _) = test_put_phase(&inv, Mode::CuObject, windows).await;
+        assert_eq!(report.failed_ops, 2);
+        assert_eq!(report.quarantined_windows, 0);
+        assert!(!returned[0].cuobject_has_token());
+        assert!(mock.hits().is_empty());
+        inv.access_key.pop();
+        let (_, returned, report, _) = test_put_phase(&inv, Mode::CuObject, returned).await;
+        assert!(returned.is_empty());
+        assert_eq!(report.rdma_receipts, 1);
+        assert_eq!(report.quarantined_windows, 1);
+        assert!(report.response_headers.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_stages_cover_only_successful_transfers_without_token_samples() {
+        let mock = Arc::new(Mock::failing_puts(64, 0, &[0, 2]));
+        let port = spawn(&mock).await;
+        let inv = http_inv(&[port], Op::Put, 64, 4, 2, false, true);
+        let (_, _, report, _) = test_put_phase(
+            &inv,
+            Mode::Http {
+                payload: http_payload(64),
+            },
+            vec![],
+        )
+        .await;
+        assert_eq!((report.successful_ops, report.failed_ops), (2, 2));
+        assert_eq!(report.active_workers_end, 2);
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("token_acquire").is_none());
+        assert!(json.get("token_release").is_none());
+        let total =
+            report.response_headers.unwrap().mean_ms + report.response_drain.unwrap().mean_ms;
+        assert!((total - report.latency.mean_ms).abs() < report.latency.mean_ms * 0.02);
+    }
+
+    async fn test_put_phase(
+        inv: &Invocation,
+        mode: Mode,
+        windows: Vec<Window>,
+    ) -> (i32, Vec<Window>, stats::Report, Vec<u64>) {
+        phase(
+            inv,
+            &http_client(inv).unwrap(),
+            &mode,
+            &PreparedPayload {
+                spec: payload_spec(inv),
+                template: Bytes::new(),
+            },
+            windows,
+            Phase {
+                name: "put",
+                put: true,
+                limit: inv.objects,
+                duration: None,
+                warmup: None,
+                keys: ReadSet::Sequential,
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -2175,6 +2396,7 @@ mod tests {
             object_size: size,
             window: crate::size::window_bytes(size),
             concurrent,
+            cuobject_spares: 0,
             duration: None,
             warmup: None,
             objects: Some(objects),
