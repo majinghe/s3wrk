@@ -57,9 +57,38 @@ impl Transport {
         }
     }
 
-    /// Only RDMA initializes NIXL/UCX. HTTP must not.
-    pub fn uses_nixl(self) -> bool {
+    /// RDMA never falls back to an HTTP body. HTTP must not open NIXL or cuObject.
+    pub fn uses_rdma(self) -> bool {
         matches!(self, Self::Rdma)
+    }
+
+    /// Default RDMA still initializes NIXL/UCX. HTTP must not.
+    pub fn uses_nixl(self) -> bool {
+        self.uses_rdma()
+    }
+}
+
+/// RDMA backend. `nixl` is the default so existing `--transport rdma` commands
+/// keep the NIXL/UCX path. `cuobject` uses NVIDIA cuObject host-memory tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum RdmaBackend {
+    #[default]
+    Nixl,
+    Cuobject,
+}
+
+impl RdmaBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nixl => "nixl",
+            Self::Cuobject => "cuobject",
+        }
+    }
+}
+
+impl std::fmt::Display for RdmaBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -167,6 +196,8 @@ pub struct Invocation {
     pub cleanup_concurrency: usize,
     /// `rdma` (default) or `http`. RDMA never falls back to an HTTP body.
     pub transport: Transport,
+    /// `nixl` (default) or `cuobject`. Ignored for `--transport http`.
+    pub rdma_backend: RdmaBackend,
     /// Number of UCX workers for the NIXL agent (`--transport rdma`).
     pub nixl_workers: usize,
     /// NIXL progress thread poll delay in microseconds (`--transport rdma`).
@@ -224,17 +255,18 @@ where
 #[command(
     name = "s3wrk",
     version,
-    about = "Benchmark RustFS S3 over RDMA/NIXL or plain HTTP",
+    about = "Benchmark RustFS S3 over RDMA/NIXL, RDMA/cuObject, or plain HTTP",
     long_about = "Warp-style put and get against RustFS.\n\
---transport rdma (default) is S3-over-RDMA on NIXL/UCX and never falls back to HTTP.\n\
---transport http sends the object bytes in the body and does not initialize NIXL.\n\
+--transport rdma (default) is S3-over-RDMA and never falls back to HTTP.\n\
+--rdma-backend nixl (default) uses NIXL/UCX. --rdma-backend cuobject uses NVIDIA cuObject host memory.\n\
+--transport http sends the object bytes in the body and does not initialize NIXL or cuObject.\n\
 Path-style addressing. Pass node data IPs to --host, not a VIP.\n\
 This is not MinIO warp --rdma."
 )]
 struct Cli {
-    /// Data path. `rdma` (default) registers NIXL memory and refuses an HTTP
+    /// Data path. `rdma` (default) registers host memory and refuses an HTTP
     /// fallback. `http` sends the object in the request body and does not
-    /// initialize NIXL.
+    /// initialize NIXL or cuObject.
     #[arg(
         long,
         value_enum,
@@ -243,6 +275,16 @@ struct Cli {
         global = true
     )]
     transport: Transport,
+    /// RDMA backend. `nixl` (default) keeps the NIXL/UCX path. `cuobject`
+    /// registers host memory with the NVIDIA cuObject client SDK.
+    #[arg(
+        long = "rdma-backend",
+        value_enum,
+        value_name = "nixl|cuobject",
+        default_value_t = RdmaBackend::Nixl,
+        global = true
+    )]
+    rdma_backend: RdmaBackend,
     #[command(subcommand)]
     command: Command,
 }
@@ -362,6 +404,7 @@ struct Common {
 
 fn invocation(cli: Cli) -> Result<Invocation, String> {
     let transport = cli.transport;
+    let rdma_backend = cli.rdma_backend;
     let (op, common, prepare_first) = match cli.command {
         Command::Put(common) => (Op::Put, common, false),
         Command::Prepare(common) => (Op::Prepare, common, false),
@@ -477,6 +520,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         noclear: common.noclear,
         cleanup_concurrency: common.cleanup_concurrency,
         transport,
+        rdma_backend,
         nixl_workers: common.nixl_workers,
         pthr_delay_us: common.pthr_delay_us,
         verify: common.verify,
@@ -737,6 +781,7 @@ mod tests {
         assert!(inv.json);
         assert!(!inv.prepare_first);
         assert_eq!(inv.transport, Transport::Rdma);
+        assert_eq!(inv.rdma_backend, RdmaBackend::Nixl);
         assert!(inv.transport.uses_nixl());
     }
 
@@ -1154,8 +1199,12 @@ mod tests {
         args.extend(["--objects", "1"]);
         let inv = parse(&args);
         assert_eq!(inv.transport, Transport::Rdma);
+        assert_eq!(inv.rdma_backend, RdmaBackend::Nixl);
+        assert_eq!(RdmaBackend::default(), RdmaBackend::Nixl);
         assert!(Transport::Rdma.uses_nixl());
+        assert!(Transport::Rdma.uses_rdma());
         assert!(!Transport::Http.uses_nixl());
+        assert!(!Transport::Http.uses_rdma());
         assert_eq!(Transport::default(), Transport::Rdma);
 
         let mut before = vec!["s3wrk", "--transport", "http", "put"];
@@ -1200,6 +1249,46 @@ mod tests {
         bad.extend(host_args());
         let err = from_args(bad).unwrap_err();
         assert!(err.contains("rdma") && err.contains("http"), "{err}");
+    }
+
+    #[test]
+    fn rdma_backend_defaults_to_nixl_and_selects_cuobject() {
+        let mut args = vec!["s3wrk", "put"];
+        args.extend(host_args());
+        args.extend(["--objects", "1"]);
+        let inv = parse(&args);
+        assert_eq!(inv.rdma_backend, RdmaBackend::Nixl);
+        assert_eq!(inv.transport, Transport::Rdma);
+
+        let mut cuobject = vec!["s3wrk", "--rdma-backend", "cuobject", "put"];
+        cuobject.extend(host_args());
+        cuobject.extend(["--objects", "1"]);
+        let selected = parse(&cuobject);
+        assert_eq!(selected.rdma_backend, RdmaBackend::Cuobject);
+        assert_eq!(selected.transport, Transport::Rdma);
+
+        let mut after = vec!["s3wrk", "get", "--rdma-backend", "nixl"];
+        after.extend(host_args());
+        assert_eq!(parse(&after).rdma_backend, RdmaBackend::Nixl);
+
+        let mut http = vec![
+            "s3wrk",
+            "--transport",
+            "http",
+            "--rdma-backend",
+            "cuobject",
+            "put",
+        ];
+        http.extend(host_args());
+        http.extend(["--objects", "1"]);
+        let http_inv = parse(&http);
+        assert_eq!(http_inv.transport, Transport::Http);
+        assert_eq!(http_inv.rdma_backend, RdmaBackend::Cuobject);
+
+        let mut bad = vec!["s3wrk", "put", "--rdma-backend", "ucx"];
+        bad.extend(host_args());
+        let err = from_args(bad).unwrap_err();
+        assert!(err.contains("nixl") && err.contains("cuobject"), "{err}");
     }
 
     #[test]

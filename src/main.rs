@@ -23,11 +23,28 @@ fn run() -> Result<i32, String> {
 }
 
 fn run_rdma(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
+    match invocation.rdma_backend {
+        s3wrk::cli::RdmaBackend::Nixl => run_nixl(invocation),
+        s3wrk::cli::RdmaBackend::Cuobject => run_cuobject(invocation),
+    }
+}
+
+fn run_nixl(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
     let nixl_config = s3wrk::engine::NixlConfig {
         num_workers: invocation.nixl_workers,
         pthr_delay_us: invocation.pthr_delay_us,
     };
     let mut engine = s3wrk::engine::open(invocation.concurrent, invocation.window, nixl_config)
+        .map_err(|err| err.to_string())?;
+    let parts = engine.runtime();
+    let runtime = tokio_runtime()?;
+    let code = runtime.block_on(s3wrk::bench::run(parts, invocation));
+    drop(engine);
+    Ok(code)
+}
+
+fn run_cuobject(invocation: s3wrk::cli::Invocation) -> Result<i32, String> {
+    let mut engine = s3wrk::engine::open_cuobject(invocation.concurrent, invocation.window)
         .map_err(|err| err.to_string())?;
     let parts = engine.runtime();
     let runtime = tokio_runtime()?;

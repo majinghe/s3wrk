@@ -364,6 +364,35 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_payload_signs_cuobject_token() {
+        let when = UNIX_EPOCH + Duration::from_secs(1_369_353_600);
+        let headers = [
+            ("content-length", "0"),
+            ("user-agent", "s3wrk"),
+            ("x-amz-rdma-token", "aa:10:bb:1:2:0"),
+        ];
+        let signed = sign(&SignInput {
+            method: "PUT",
+            canonical_uri: "/bucket/key",
+            query: &[],
+            host: "10.0.0.1:9000",
+            region: "us-east-1",
+            access_key: "rustfsadmin",
+            secret_key: "rustfsadmin",
+            headers: &headers,
+            now: when,
+            payload_hash: None,
+        })
+        .unwrap();
+        assert_eq!(signed.payload_hash, "UNSIGNED-PAYLOAD");
+        assert!(signed
+            .canonical_request
+            .contains("x-amz-rdma-token:aa:10:bb:1:2:0\n"));
+        assert!(signed.authorization.contains("x-amz-rdma-token"));
+        assert!(!signed.authorization.contains("x-rustfs-nixl"));
+    }
+
+    #[test]
     fn object_uri_preserves_key_slashes_and_encodes_spaces() {
         assert_eq!(
             object_uri("bench", "s3wrk/4194304/0000000000000001"),

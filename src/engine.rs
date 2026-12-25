@@ -25,35 +25,90 @@ impl Default for NixlConfig {
     }
 }
 
-/// One worker's reusable window inside the registered slab.
+/// One worker's reusable window. NIXL windows sit in a registered DRAM slab.
+/// cuObject windows are SDK-managed host mappings.
 pub struct Window {
-    addr: u64,
-    ptr: *mut u8,
     cap: usize,
-    // Keep the registered slab and NIXL registration alive for as long as any
-    // Window exists, even if `Engine` is dropped early.
-    #[cfg(all(feature = "nixl", target_os = "linux"))]
-    _keep: std::sync::Arc<native::Keep>,
+    inner: WindowInner,
+}
+
+#[allow(dead_code)]
+enum WindowInner {
+    Nixl {
+        addr: u64,
+        ptr: *mut u8,
+        // Keep the registered slab and NIXL registration alive for as long as
+        // any Window exists, even if `Engine` is dropped early.
+        #[cfg(all(feature = "nixl", target_os = "linux"))]
+        _keep: std::sync::Arc<native::Keep>,
+    },
+    CuObject(crate::cuobject::HostWindow),
 }
 
 // Each window is moved to exactly one worker and is not shared.
-// The slab allocation is reference-counted via `_keep` so it always outlives
-// every `Window`.
 unsafe impl Send for Window {}
 
 impl Window {
     pub fn addr(&self) -> u64 {
-        self.addr
+        match &self.inner {
+            WindowInner::Nixl { addr, .. } => *addr,
+            WindowInner::CuObject(_) => 0,
+        }
     }
 
     pub fn capacity(&self) -> usize {
         self.cap
     }
 
+    pub fn is_cuobject(&self) -> bool {
+        matches!(self.inner, WindowInner::CuObject(_))
+    }
+
     /// First `len` bytes. `len` must be at most the capacity.
     pub fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
         assert!(len <= self.cap);
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+        match &mut self.inner {
+            WindowInner::Nixl { ptr, .. } => unsafe { std::slice::from_raw_parts_mut(*ptr, len) },
+            WindowInner::CuObject(window) => {
+                window.bytes_mut(len).unwrap_or_else(|err| panic!("{err}"))
+            }
+        }
+    }
+
+    pub fn acquire_cuobject_token(&mut self, put: bool, len: usize) -> Result<String, String> {
+        match &mut self.inner {
+            WindowInner::CuObject(window) => window.acquire_token(put, len),
+            WindowInner::Nixl { .. } => Err("NIXL window cannot mint a cuObject token".into()),
+        }
+    }
+
+    pub fn release_cuobject_token(&mut self) -> Result<(), String> {
+        match &mut self.inner {
+            WindowInner::CuObject(window) => window.release_token(),
+            WindowInner::Nixl { .. } => Ok(()),
+        }
+    }
+
+    pub fn cuobject_has_token(&self) -> bool {
+        match &self.inner {
+            WindowInner::CuObject(window) => window.has_token(),
+            WindowInner::Nixl { .. } => false,
+        }
+    }
+
+    /// Keep an uncertain cuObject token and mapping until process exit.
+    pub fn quarantine_cuobject(self) {
+        match self.inner {
+            WindowInner::CuObject(window) => crate::cuobject::quarantine(window),
+            WindowInner::Nixl { .. } => {}
+        }
+    }
+
+    pub(crate) fn from_cuobject(window: crate::cuobject::HostWindow) -> Self {
+        Self {
+            cap: window.capacity(),
+            inner: WindowInner::CuObject(window),
+        }
     }
 }
 
@@ -338,6 +393,33 @@ pub fn open(concurrency: usize, window: u64, config: NixlConfig) -> Result<Engin
     }
 }
 
+/// Register one host window per worker with the NVIDIA cuObject client SDK.
+pub fn open_cuobject(
+    concurrency: usize,
+    window: u64,
+) -> Result<Engine, crate::cuobject::OpenError> {
+    let host = crate::cuobject::open(concurrency, window)?;
+    Ok(engine_from_cuobject(host))
+}
+
+/// Test-only cuObject windows that do not load the NVIDIA SDK.
+#[cfg(test)]
+pub fn open_fake_cuobject(
+    concurrency: usize,
+    window: u64,
+) -> Result<Engine, crate::cuobject::OpenError> {
+    let host = crate::cuobject::open_fake(concurrency, window)?;
+    Ok(engine_from_cuobject(host))
+}
+
+fn engine_from_cuobject(host: Vec<crate::cuobject::HostWindow>) -> Engine {
+    Engine {
+        agent_name: String::new(),
+        metadata_b64: String::new(),
+        windows: host.into_iter().map(Window::from_cuobject).collect(),
+    }
+}
+
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 mod native {
     use super::{Engine, NixlConfig, OpenError, Window};
@@ -501,10 +583,12 @@ mod native {
             let offset = index * window;
             let win_ptr = unsafe { ptr.add(offset) };
             windows.push(Window {
-                addr: win_ptr as u64,
-                ptr: win_ptr,
                 cap: window,
-                _keep: Arc::clone(&keep),
+                inner: super::WindowInner::Nixl {
+                    addr: win_ptr as u64,
+                    ptr: win_ptr,
+                    _keep: Arc::clone(&keep),
+                },
             });
         }
 

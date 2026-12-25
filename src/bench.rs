@@ -1,10 +1,12 @@
 //! Concurrent put and get.
 //!
 //! `--transport rdma` (the default) keeps one registered window per worker and
-//! never copies the object through the HTTP body. `--transport http` sends one
-//! pre-allocated buffer in the request body and does not open a NIXL agent.
+//! never copies the object through the HTTP body. `--rdma-backend nixl` is the
+//! default RDMA path. `--rdma-backend cuobject` mints `x-amz-rdma-token` for
+//! each transfer. `--transport http` sends one pre-allocated buffer in the
+//! request body and does not open a NIXL agent or a cuObject client.
 
-use crate::cli::{object_key, Invocation, Op, Transport};
+use crate::cli::{object_key, Invocation, Op, RdmaBackend, Transport};
 use crate::engine::{self, PayloadSpec, RuntimeParts, Window};
 use crate::sigv4::{self, Signer};
 use crate::stats::{self, IntervalBucket, Tally};
@@ -47,15 +49,35 @@ pub async fn run(parts: RuntimeParts, invocation: Invocation) -> i32 {
         eprintln!("s3wrk: registered window is smaller than the object");
         return 1;
     }
-    eprintln!(
-        "s3wrk: NIXL agent {} , {} host windows of {}",
-        parts.agent_name,
-        parts.windows.len(),
-        crate::size::format_bytes(invocation.window)
-    );
-    let mode = Mode::Rdma {
-        agent_name: parts.agent_name,
-        metadata_b64: parts.metadata_b64,
+    let mode = match invocation.rdma_backend {
+        RdmaBackend::Nixl => {
+            if parts.windows.iter().any(Window::is_cuobject) {
+                eprintln!("s3wrk: NIXL run received cuObject windows");
+                return 1;
+            }
+            eprintln!(
+                "s3wrk: NIXL agent {} , {} host windows of {}",
+                parts.agent_name,
+                parts.windows.len(),
+                crate::size::format_bytes(invocation.window)
+            );
+            Mode::Rdma {
+                agent_name: parts.agent_name,
+                metadata_b64: parts.metadata_b64,
+            }
+        }
+        RdmaBackend::Cuobject => {
+            if parts.windows.iter().any(|window| !window.is_cuobject()) {
+                eprintln!("s3wrk: cuObject run received NIXL windows");
+                return 1;
+            }
+            eprintln!(
+                "s3wrk: cuObject {} host windows of {} (no GPU memory)",
+                parts.windows.len(),
+                crate::size::format_bytes(invocation.window)
+            );
+            Mode::CuObject
+        }
     };
     drive(invocation, client, mode, parts.windows).await
 }
@@ -124,9 +146,14 @@ enum Mode {
         agent_name: String,
         metadata_b64: String,
     },
+    CuObject,
     Http {
         payload: Bytes,
     },
+}
+
+fn mode_is_rdma(mode: &Mode) -> bool {
+    matches!(mode, Mode::Rdma { .. } | Mode::CuObject)
 }
 
 struct PreparedPayload {
@@ -163,7 +190,7 @@ async fn drive(
     // RDMA windows were painted with the historical pattern before registration.
     // Repaint only when compressibility changes those bytes. Dedup and verify
     // stamp per object later, outside the timer, and do not need this copy.
-    if matches!(mode, Mode::Rdma { .. }) && will_put && !spec.matches_startup_paint() {
+    if mode_is_rdma(&mode) && will_put && !spec.matches_startup_paint() {
         for window in &mut windows {
             window
                 .bytes_mut(object_len)
@@ -211,9 +238,10 @@ async fn drive(
             return finish(&invocation, &client, &report, &created).await;
         }
         prepared = created;
-        let via = match invocation.transport {
-            Transport::Rdma => "RDMA",
-            Transport::Http => "HTTP",
+        let via = match (invocation.transport, invocation.rdma_backend) {
+            (Transport::Http, _) => "HTTP",
+            (Transport::Rdma, RdmaBackend::Cuobject) => "cuObject",
+            (Transport::Rdma, RdmaBackend::Nixl) => "RDMA",
         };
         eprintln!(
             "s3wrk: prepared {} objects over {via}",
@@ -509,7 +537,7 @@ async fn phase(
     });
 
     let slots: Vec<Option<Window>> = match mode {
-        Mode::Rdma { .. } => windows.into_iter().map(Some).collect(),
+        Mode::Rdma { .. } | Mode::CuObject => windows.into_iter().map(Some).collect(),
         Mode::Http { .. } => (0..invocation.concurrent).map(|_| None).collect(),
     };
     let mut joins = Vec::with_capacity(slots.len());
@@ -573,6 +601,10 @@ async fn phase(
     let report = stats::report(
         spec.name,
         invocation.transport,
+        invocation
+            .transport
+            .uses_rdma()
+            .then_some(invocation.rdma_backend.as_str()),
         invocation.object_size,
         invocation.concurrent,
         elapsed,
@@ -611,6 +643,8 @@ struct Transfer {
     elapsed_ns: u64,
     ttfb_ns: Option<u64>,
     completed: Instant,
+    /// cuObject: keep the token and window because DMA may still be in flight.
+    quarantine: bool,
 }
 
 async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
@@ -650,6 +684,16 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
                 };
             }
         },
+        (Mode::CuObject, Some(win)) if win.is_cuobject() => None,
+        (Mode::CuObject, _) => {
+            shared.push_error("internal: cuObject worker is missing its window".into());
+            return WorkerDone {
+                window,
+                created,
+                latency,
+                ttfb,
+            };
+        }
         _ => None,
     };
     while let Some(index) = shared.next_index() {
@@ -674,6 +718,16 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
         .await
         {
             Ok(transfer) => {
+                if transfer.quarantine {
+                    if let Some(held) = window.take() {
+                        held.quarantine_cuobject();
+                    }
+                    shared.push_error(format!(
+                        "{} {} {key}: cuObject token kept after an uncertain transfer",
+                        if shared.put { "PUT" } else { "GET" },
+                        endpoint.origin,
+                    ));
+                }
                 if shared.put && transfer.outcome.is_success() {
                     created.push(key_index);
                 }
@@ -692,6 +746,11 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
                 }
             }
             Err((err, completed_at)) => {
+                if window.as_ref().is_some_and(Window::cuobject_has_token) {
+                    if let Some(held) = window.take() {
+                        held.quarantine_cuobject();
+                    }
+                }
                 if shared.in_measurement_window(completed_at) {
                     let mut tally = Tally::default();
                     tally.account_transport_error();
@@ -718,6 +777,9 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
                 }
             }
         }
+        if stop_after_quarantine(&window) && matches!(shared.mode, Mode::CuObject) {
+            break;
+        }
     }
     if let Some(slot) = open.take() {
         shared.merge_interval(slot.index, slot.bucket);
@@ -728,6 +790,10 @@ async fn worker(shared: Arc<Shared>, mut window: Option<Window>) -> WorkerDone {
         latency,
         ttfb,
     }
+}
+
+fn stop_after_quarantine(window: &Option<Window>) -> bool {
+    window.is_none()
 }
 
 fn note_sample(
@@ -791,6 +857,7 @@ async fn execute(
             };
             execute_rdma(shared, signer, buffer, window, endpoint, key, key_index).await
         }
+        Mode::CuObject => execute_cuobject(shared, signer, window, endpoint, key, key_index).await,
         Mode::Http { .. } => execute_http(shared, signer, scratch, endpoint, key, key_index).await,
     }
 }
@@ -823,9 +890,9 @@ async fn execute_rdma(
             agent_name,
             metadata_b64,
         } => (agent_name.as_str(), metadata_b64.as_str()),
-        Mode::Http { .. } => {
+        Mode::Http { .. } | Mode::CuObject => {
             return Err((
-                "internal: RDMA request while transport is http".into(),
+                "internal: NIXL request while transport is not nixl".into(),
                 Instant::now(),
             ));
         }
@@ -917,6 +984,135 @@ async fn execute_rdma(
         elapsed_ns,
         ttfb_ns: None,
         completed,
+        quarantine: false,
+    })
+}
+
+async fn execute_cuobject(
+    shared: &Shared,
+    signer: &mut Signer,
+    window: &mut Option<Window>,
+    endpoint: &EndpointTarget,
+    key: &str,
+    key_index: u64,
+) -> Result<Transfer, (String, Instant)> {
+    let Some(win) = window.as_mut() else {
+        return Err((
+            "internal: cuObject worker is missing its window".into(),
+            Instant::now(),
+        ));
+    };
+    if shared.put && shared.spec.needs_per_object() {
+        engine::prepare_object_bytes(
+            win.bytes_mut(shared.object_len),
+            &shared.template,
+            shared.spec,
+            key_index,
+        );
+    } else if !shared.put && shared.verify {
+        engine::poison_payload(win.bytes_mut(shared.object_len));
+    }
+    let token = win
+        .acquire_cuobject_token(shared.put, shared.object_len)
+        .map_err(|err| (err, Instant::now()))?;
+    let uri = sigv4::object_uri(&shared.bucket, key);
+    let url = format!("{}{uri}", endpoint.origin);
+    let put_headers = [
+        ("user-agent", "s3wrk"),
+        (wire::CUOBJECT_TOKEN_HEADER, token.as_str()),
+        ("content-length", "0"),
+    ];
+    let refs: &[(&str, &str)] = if shared.put {
+        &put_headers
+    } else {
+        &put_headers[..2]
+    };
+    let signed = match signer.sign(
+        if shared.put { "PUT" } else { "GET" },
+        &uri,
+        &[],
+        &endpoint.host_header,
+        refs,
+        std::time::SystemTime::now(),
+        None,
+    ) {
+        Ok(signed) => signed,
+        Err(err) => {
+            let _ = win.release_cuobject_token();
+            return Err((err, Instant::now()));
+        }
+    };
+
+    let method = if shared.put {
+        reqwest::Method::PUT
+    } else {
+        reqwest::Method::GET
+    };
+    let mut builder = shared.client.request(method, &url);
+    for (name, value) in refs {
+        builder = builder.header(*name, *value);
+    }
+    builder = builder
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.payload_hash)
+        .header("authorization", &signed.authorization);
+    if shared.put {
+        builder = builder.body("");
+    }
+    let request = match builder.build() {
+        Ok(request) => request,
+        Err(err) => {
+            let _ = win.release_cuobject_token();
+            return Err((err.to_string(), Instant::now()));
+        }
+    };
+    let started = Instant::now();
+    let response = match shared.client.execute(request).await {
+        Ok(response) => response,
+        Err(err) => {
+            // The request may have reached the server. Keep the token.
+            return Err((err.to_string(), Instant::now()));
+        }
+    };
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let mut body_len = 0u64;
+    let mut response = response;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body_len += chunk.len() as u64,
+            Ok(None) => break,
+            Err(err) => return Err((err.to_string(), Instant::now())),
+        }
+    }
+    let completed = Instant::now();
+    let elapsed_ns = completed.saturating_duration_since(started).as_nanos() as u64;
+    let mut outcome = wire::classify(status, &headers, body_len, 200, shared.object_size);
+    let release = crate::cuobject::token_may_release(true, outcome.had_receipt());
+    if release {
+        if let Err(err) = win.release_cuobject_token() {
+            return Err((err, Instant::now()));
+        }
+        if shared.verify && !shared.put && outcome.is_success() {
+            let matched = engine::contents_match(
+                win.bytes_mut(shared.object_len),
+                &shared.template,
+                shared.spec,
+                key_index,
+            );
+            if !matched {
+                outcome = Outcome::VerifyMismatch {
+                    had_receipt: outcome.had_receipt(),
+                };
+            }
+        }
+    }
+    Ok(Transfer {
+        outcome,
+        elapsed_ns,
+        ttfb_ns: None,
+        completed,
+        quarantine: !release,
     })
 }
 
@@ -950,7 +1146,7 @@ async fn execute_http(
                     }
                     Some(payload.clone())
                 }
-                Mode::Rdma { .. } => {
+                Mode::Rdma { .. } | Mode::CuObject => {
                     return Err((
                         "internal: HTTP request while transport is rdma".into(),
                         Instant::now(),
@@ -1052,6 +1248,7 @@ async fn execute_http(
         elapsed_ns,
         ttfb_ns,
         completed,
+        quarantine: false,
     })
 }
 
@@ -1071,6 +1268,20 @@ fn rdma_request_headers(
             metadata_b64.to_string(),
         ),
         (wire::NIXL_BUFFER_HEADER.to_string(), buffer.to_string()),
+    ];
+    if put {
+        owned.push(("content-length".to_string(), "0".to_string()));
+    }
+    owned
+}
+
+/// Headers on a cuObject data request. The body stays empty; the token names
+/// the registered host buffer. NIXL descriptor headers are not sent.
+#[cfg(test)]
+fn cuobject_request_headers(token: &str, put: bool) -> Vec<(String, String)> {
+    let mut owned = vec![
+        ("user-agent".to_string(), "s3wrk".to_string()),
+        (wire::CUOBJECT_TOKEN_HEADER.to_string(), token.to_string()),
     ];
     if put {
         owned.push(("content-length".to_string(), "0".to_string()));
@@ -1271,6 +1482,31 @@ mod tests {
         let get = rdma_request_headers("agent", "b64", "dram:0:1:4", false);
         assert!(get.iter().all(|(name, _)| name != "content-length"));
         assert!(get.iter().any(|(name, _)| name == wire::NIXL_BUFFER_HEADER));
+        assert!(headers
+            .iter()
+            .all(|(name, _)| name != wire::CUOBJECT_TOKEN_HEADER));
+    }
+
+    #[test]
+    fn cuobject_headers_sign_a_token_and_omit_nixl_descriptors() {
+        let headers = cuobject_request_headers("tok:16:put:1", true);
+        assert!(headers.iter().any(|(name, value)| {
+            name == wire::CUOBJECT_TOKEN_HEADER && value == "tok:16:put:1"
+        }));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "content-length" && value == "0"));
+        assert!(headers
+            .iter()
+            .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
+        let get = cuobject_request_headers("tok:16:get:1", false);
+        assert!(get.iter().all(|(name, _)| name != "content-length"));
+        assert!(get
+            .iter()
+            .any(|(name, _)| name == wire::CUOBJECT_TOKEN_HEADER));
+        assert!(get
+            .iter()
+            .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
     }
 
     #[test]
@@ -1798,6 +2034,121 @@ mod tests {
         assert!(!shared.in_measurement_window(deadline + Duration::from_millis(1)));
     }
 
+    fn rdma_inv(
+        ports: &[u16],
+        op: Op,
+        size: u64,
+        objects: u64,
+        concurrent: usize,
+        backend: RdmaBackend,
+    ) -> Invocation {
+        let mut inv = http_inv(ports, op, size, objects, concurrent, false, true);
+        inv.transport = Transport::Rdma;
+        inv.rdma_backend = backend;
+        inv
+    }
+
+    async fn run_fake_cuobject(inv: Invocation) -> i32 {
+        let mut engine =
+            crate::engine::open_fake_cuobject(inv.concurrent, inv.window).expect("fake cuObject");
+        let parts = engine.runtime();
+        crate::bench::run(parts, inv).await
+    }
+
+    #[tokio::test]
+    async fn cuobject_put_sends_signed_token_without_nixl_headers() {
+        let mock = Arc::new(Mock::rdma(64));
+        let port = spawn(&mock).await;
+        let code = timeout(run_fake_cuobject(rdma_inv(
+            &[port],
+            Op::Put,
+            64,
+            3,
+            2,
+            RdmaBackend::Cuobject,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        let hits = mock.hits();
+        let puts = object_hits(&hits, "PUT");
+        assert_eq!(puts.len(), 3, "hits={hits:?}");
+        for hit in &puts {
+            let token = header(hit, wire::CUOBJECT_TOKEN_HEADER).expect("token");
+            assert!(token.starts_with("s3wrk-fake:64:put:"), "{token}");
+            assert_eq!(header(hit, "content-length"), Some("0"));
+            assert!(hit.body.is_empty());
+            assert_eq!(
+                header(hit, "x-amz-content-sha256"),
+                Some(wire::UNSIGNED_PAYLOAD)
+            );
+            let auth = header(hit, "authorization").expect("authorization");
+            assert!(auth.contains("x-amz-rdma-token"), "{auth}");
+            assert!(!auth.contains("x-rustfs-nixl"), "{auth}");
+            assert!(hit
+                .headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("x-rustfs-nixl")));
+        }
+        assert_no_nixl(&hits);
+    }
+
+    #[tokio::test]
+    async fn cuobject_get_sends_token_and_requires_receipt() {
+        let mock = Arc::new(Mock::rdma(32));
+        let port = spawn(&mock).await;
+        let code = timeout(run_fake_cuobject(rdma_inv(
+            &[port],
+            Op::Get,
+            32,
+            2,
+            1,
+            RdmaBackend::Cuobject,
+        )))
+        .await;
+        assert_eq!(code, 0);
+        let gets = object_hits(&mock.hits(), "GET");
+        assert_eq!(gets.len(), 2);
+        for hit in &gets {
+            let token = header(hit, wire::CUOBJECT_TOKEN_HEADER).expect("token");
+            assert!(token.contains(":get:"), "{token}");
+            assert!(hit.body.is_empty());
+            assert!(header(hit, "authorization")
+                .unwrap()
+                .contains("x-amz-rdma-token"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cuobject_missing_receipt_is_a_failed_operation() {
+        let mock = Arc::new(Mock::rdma_missing_receipt(16));
+        let port = spawn(&mock).await;
+        let code = timeout(run_fake_cuobject(rdma_inv(
+            &[port],
+            Op::Put,
+            16,
+            2,
+            1,
+            RdmaBackend::Cuobject,
+        )))
+        .await;
+        assert_eq!(code, 2);
+        let puts = object_hits(&mock.hits(), "PUT");
+        // The first missing receipt is uncertain, so that worker keeps the
+        // token and does not reuse the window for the second object.
+        assert_eq!(puts.len(), 1);
+        for hit in &puts {
+            assert!(header(hit, wire::CUOBJECT_TOKEN_HEADER).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cuobject_runner_refuses_http_transport() {
+        let mut inv = rdma_inv(&[1], Op::Put, 32, 1, 1, RdmaBackend::Cuobject);
+        inv.transport = Transport::Http;
+        let mut engine = crate::engine::open_fake_cuobject(1, inv.window).unwrap();
+        assert_eq!(crate::bench::run(engine.runtime(), inv).await, 1);
+    }
+
     fn http_inv(
         ports: &[u16],
         op: Op,
@@ -1835,6 +2186,7 @@ mod tests {
             noclear,
             cleanup_concurrency: 4,
             transport: Transport::Http,
+            rdma_backend: RdmaBackend::Nixl,
             nixl_workers: 1,
             pthr_delay_us: 0,
             verify: false,
@@ -1934,6 +2286,11 @@ mod tests {
         /// GET of an object returns the body last PUT to that path.
         echo: bool,
         stored: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        /// Serve object PUT/GET as RDMA receipts when the request carries a token.
+        rdma: bool,
+        /// Reply 200 without `x-amz-rdma-reply`, the silent HTTP fallback.
+        omit_receipt: bool,
+        object_size: u64,
     }
 
     impl Mock {
@@ -1947,7 +2304,22 @@ mod tests {
                 put_ok: None,
                 echo: false,
                 stored: Mutex::new(std::collections::HashMap::new()),
+                rdma: false,
+                omit_receipt: false,
+                object_size: object_size as u64,
             }
+        }
+
+        fn rdma(object_size: usize) -> Self {
+            let mut mock = Self::new(object_size, object_size);
+            mock.rdma = true;
+            mock
+        }
+
+        fn rdma_missing_receipt(object_size: usize) -> Self {
+            let mut mock = Self::rdma(object_size);
+            mock.omit_receipt = true;
+            mock
         }
 
         fn echoing(object_size: usize) -> Self {
@@ -2012,6 +2384,13 @@ mod tests {
                     .insert(hit.path.clone(), hit.body.clone());
             }
         }
+        if mock.rdma && hit.path.contains("/s3wrk/") && (hit.method == "PUT" || hit.method == "GET")
+        {
+            if mock.omit_receipt {
+                return empty_ok();
+            }
+            return rdma_receipt(mock.object_size);
+        }
         if hit.method == "GET" && hit.path.contains("/s3wrk/") {
             if mock.echo {
                 let body = mock
@@ -2070,6 +2449,13 @@ mod tests {
 
     fn empty_ok() -> Vec<u8> {
         http_status(200, "OK", b"")
+    }
+
+    fn rdma_receipt(bytes: u64) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: {bytes}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
     }
 
     fn http_status(status: u16, reason: &str, body: &[u8]) -> Vec<u8> {

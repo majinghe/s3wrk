@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Linux build of s3wrk against a real NIXL 1.5.2 prefix.
 # Missing headers or libraries fail the build (no dlopen stub).
+# The default RDMA backend remains NIXL. For cuObject, use scripts/build-cuobject.sh.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

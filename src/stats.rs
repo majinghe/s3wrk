@@ -112,6 +112,9 @@ impl LatencyReport {
 pub struct Report {
     pub operation: String,
     pub transport: String,
+    /// `nixl` or `cuobject` on RDMA runs. Absent for HTTP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdma_backend: Option<String>,
     pub size_bytes: u64,
     pub size: String,
     pub concurrency: usize,
@@ -177,6 +180,7 @@ pub struct SteadyState {
 pub fn report(
     operation: &str,
     transport: Transport,
+    rdma_backend: Option<&str>,
     size_bytes: u64,
     concurrency: usize,
     elapsed: Duration,
@@ -198,6 +202,7 @@ pub fn report(
     Report {
         operation: operation.to_string(),
         transport: transport.as_str().to_string(),
+        rdma_backend: rdma_backend.map(str::to_string),
         size_bytes,
         size: crate::size::format_bytes(size_bytes),
         concurrency,
@@ -471,6 +476,7 @@ pub fn format_text(report: &Report) -> String {
         "\
 operation: {operation}
 transport: {transport}
+rdma-backend: {rdma_backend}
 client-id: {client_id}
 size: {size} ({size_bytes} bytes)
 concurrency: {concurrency}
@@ -486,6 +492,7 @@ latency: min {min:.3} ms  mean {mean:.3} ms  p50 {p50:.3} ms  p90 {p90:.3} ms  p
 ",
         operation = report.operation,
         transport = report.transport,
+        rdma_backend = report.rdma_backend.as_deref().unwrap_or("-"),
         client_id = report.client_id,
         size = report.size,
         size_bytes = report.size_bytes,
@@ -684,6 +691,7 @@ mod tests {
         let report = report(
             "put",
             Transport::Rdma,
+            Some("nixl"),
             1_048_576,
             64,
             Duration::from_secs(1),
@@ -713,6 +721,7 @@ mod tests {
         let text = format_text(&report);
         assert!(text.contains("operation: put"));
         assert!(text.contains("transport: rdma"));
+        assert!(text.contains("rdma-backend: nixl"));
         assert!(text.contains("client-id: legacy"));
         assert!(text.contains("successful ops: 1"));
         assert!(text.contains("verify failures: 0"));
@@ -722,6 +731,7 @@ mod tests {
         assert!(text.contains("MiB/s"));
         let json = format_json(&report);
         assert!(json.contains("\"transport\": \"rdma\""));
+        assert!(json.contains("\"rdma_backend\": \"nixl\""));
         assert!(json.contains("\"missing_reply_2xx\""));
         assert!(json.contains("\"rdma_receipts\": 1"));
         assert!(json.contains("\"p99.9_ms\""));
@@ -738,6 +748,7 @@ mod tests {
         let http_report = super::report(
             "get",
             Transport::Http,
+            None,
             32,
             2,
             Duration::from_secs(1),
@@ -756,6 +767,7 @@ mod tests {
         assert!(http_text.contains("ttfb:"));
         assert!(format_json(&http_report).contains("\"transport\": \"http\""));
         assert!(format_json(&http_report).contains("\"ttfb\""));
+        assert!(!format_json(&http_report).contains("\"rdma_backend\""));
     }
 
     #[test]
