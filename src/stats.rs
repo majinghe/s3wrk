@@ -25,6 +25,15 @@ pub struct Tally {
 }
 
 impl Tally {
+    pub fn merge(&mut self, other: Self) {
+        self.successful += other.successful;
+        self.failed += other.failed;
+        self.missing_reply += other.missing_reply;
+        self.missing_reply_2xx += other.missing_reply_2xx;
+        self.rdma_receipts += other.rdma_receipts;
+        self.verify_failures += other.verify_failures;
+    }
+
     pub fn account_outcome(&mut self, outcome: &Outcome) {
         if outcome.is_success() {
             self.successful += 1;
@@ -118,6 +127,17 @@ pub struct Report {
     pub size_bytes: u64,
     pub size: String,
     pub concurrency: usize,
+    pub active_workers_end: usize,
+    pub quarantined_windows: usize,
+    pub replacement_windows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<LatencyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_drain: Option<LatencyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_acquire: Option<LatencyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_release: Option<LatencyReport>,
     pub duration_secs: f64,
     pub successful_ops: u64,
     pub failed_ops: u64,
@@ -206,6 +226,13 @@ pub fn report(
         size_bytes,
         size: crate::size::format_bytes(size_bytes),
         concurrency,
+        active_workers_end: concurrency,
+        quarantined_windows: 0,
+        replacement_windows: 0,
+        response_headers: None,
+        response_drain: None,
+        token_acquire: None,
+        token_release: None,
         duration_secs: secs,
         successful_ops: tally.successful,
         failed_ops: tally.failed,
@@ -440,7 +467,7 @@ pub fn write_intervals(
     Ok(())
 }
 
-fn latency_view(hist: &Histogram<u64>) -> LatencyReport {
+pub(crate) fn latency_view(hist: &Histogram<u64>) -> LatencyReport {
     if hist.is_empty() {
         return LatencyReport::zero();
     }
@@ -514,6 +541,23 @@ latency: min {min:.3} ms  mean {mean:.3} ms  p50 {p50:.3} ms  p90 {p90:.3} ms  p
         p999 = report.latency.p99_9_ms,
         max = report.latency.max_ms,
     );
+    text.push_str(&format!(
+        "active_workers_end: {}  quarantined_windows: {}  replacement_windows: {}\n",
+        report.active_workers_end, report.quarantined_windows, report.replacement_windows
+    ));
+    for (name, stage) in [
+        ("response_headers", &report.response_headers),
+        ("response_drain", &report.response_drain),
+        ("token_acquire", &report.token_acquire),
+        ("token_release", &report.token_release),
+    ] {
+        if let Some(stage) = stage {
+            text.push_str(&format!(
+                "{name}: mean {:.6} ms  p50 {:.6} ms  p99 {:.6} ms\n",
+                stage.mean_ms, stage.p50_ms, stage.p99_ms
+            ));
+        }
+    }
     if let Some(ttfb) = &report.ttfb {
         text.push_str(&format!(
             "ttfb: min {min:.3} ms  mean {mean:.3} ms  p50 {p50:.3} ms  p90 {p90:.3} ms  p99 {p99:.3} ms  p99.9 {p999:.3} ms  max {max:.3} ms\n",

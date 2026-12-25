@@ -138,8 +138,8 @@ pub fn open_fake(concurrency: usize, window: u64) -> Result<Vec<HostWindow>, Ope
 /// Confirmed RDMA receipts prove the transfer completed. A request that never
 /// left the client proves DMA never started. Timeouts, missing receipts, and
 /// any other uncertain result keep the token and the registered window.
-pub fn token_may_release(request_sent: bool, had_receipt: bool) -> bool {
-    !request_sent || had_receipt
+pub fn token_may_release(request_sent: bool, confirmed_receipt: bool) -> bool {
+    !request_sent || confirmed_receipt
 }
 
 #[cfg(all(feature = "cuobject", target_os = "linux"))]
@@ -252,7 +252,8 @@ mod native {
         }
 
         pub(super) fn has_token(&self) -> bool {
-            unsafe { s3wrk_cuobj_has_token(self.raw) != 0 }
+            // The SDK may consume the token pointer even on a failed release.
+            self.released_failed || unsafe { s3wrk_cuobj_has_token(self.raw) != 0 }
         }
     }
 
@@ -261,7 +262,7 @@ mod native {
             if self.raw.is_null() {
                 return;
             }
-            let keep = self.has_token() || self.released_failed;
+            let keep = self.has_token();
             unsafe { s3wrk_cuobj_window_close(self.raw) };
             self.raw = std::ptr::null_mut();
             if keep {

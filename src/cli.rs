@@ -176,6 +176,7 @@ pub struct Invocation {
     pub object_size: u64,
     pub window: u64,
     pub concurrent: usize,
+    pub cuobject_spares: usize,
     /// Wall-clock limit. Absent on get means stop after `objects` reads.
     /// A put with neither this nor an explicit `--objects` is one minute.
     pub duration: Option<Duration>,
@@ -327,6 +328,9 @@ struct Common {
     /// In-flight operations. RDMA also registers this many host windows.
     #[arg(long, default_value_t = 1)]
     concurrent: usize,
+    /// Extra registered cuObject windows to replace quarantined windows.
+    #[arg(long, default_value_t = 0)]
+    cuobject_spares: usize,
     /// Measured run length, for example 60s, 5m, or 1h.
     #[arg(long)]
     duration: Option<String>,
@@ -426,6 +430,20 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
     if common.concurrent == 0 {
         return Err("--concurrent must be at least 1".into());
     }
+    if common.cuobject_spares > 0 {
+        if transport != Transport::Rdma || rdma_backend != RdmaBackend::Cuobject {
+            return Err(
+                "--cuobject-spares requires --transport rdma --rdma-backend cuobject".into(),
+            );
+        }
+        if common
+            .concurrent
+            .checked_add(common.cuobject_spares)
+            .is_none()
+        {
+            return Err("cuObject window count overflow".into());
+        }
+    }
     let env_bucket = std::env::var("S3WRK_BUCKET").ok();
     let bucket = bucket_from(common.bucket.as_deref(), env_bucket.as_deref())?;
     if common.prefix.is_empty() {
@@ -509,6 +527,7 @@ fn invocation(cli: Cli) -> Result<Invocation, String> {
         object_size,
         window: size::window_bytes(object_size),
         concurrent: common.concurrent,
+        cuobject_spares: common.cuobject_spares,
         duration,
         warmup,
         objects,
@@ -1266,6 +1285,10 @@ mod tests {
         let selected = parse(&cuobject);
         assert_eq!(selected.rdma_backend, RdmaBackend::Cuobject);
         assert_eq!(selected.transport, Transport::Rdma);
+        cuobject.extend(["--cuobject-spares", "2"]);
+        assert_eq!(parse(&cuobject).cuobject_spares, 2);
+        args.extend(["--cuobject-spares", "1"]);
+        assert!(from_args(&args).unwrap_err().contains("--cuobject-spares"));
 
         let mut after = vec!["s3wrk", "get", "--rdma-backend", "nixl"];
         after.extend(host_args());
@@ -1284,6 +1307,8 @@ mod tests {
         let http_inv = parse(&http);
         assert_eq!(http_inv.transport, Transport::Http);
         assert_eq!(http_inv.rdma_backend, RdmaBackend::Cuobject);
+        http.extend(["--cuobject-spares", "1"]);
+        assert!(from_args(&http).unwrap_err().contains("--cuobject-spares"));
 
         let mut bad = vec!["s3wrk", "put", "--rdma-backend", "ucx"];
         bad.extend(host_args());

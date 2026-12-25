@@ -96,10 +96,19 @@ impl Window {
         }
     }
 
-    /// Keep an uncertain cuObject token and mapping until process exit.
     pub fn quarantine_cuobject(self) {
+        if self.is_cuobject() {
+            self.quarantine();
+        }
+    }
+
+    /// Keep the SDK client or NIXL slab registration alive until process exit.
+    pub(crate) fn quarantine(self) {
         match self.inner {
             WindowInner::CuObject(window) => crate::cuobject::quarantine(window),
+            #[cfg(all(feature = "nixl", target_os = "linux"))]
+            WindowInner::Nixl { _keep, .. } => std::mem::forget(_keep),
+            #[cfg(not(all(feature = "nixl", target_os = "linux")))]
             WindowInner::Nixl { .. } => {}
         }
     }
