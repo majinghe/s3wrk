@@ -216,7 +216,7 @@ mod native {
     unsafe impl Send for NativeWindow {}
 
     impl NativeWindow {
-        fn acquire_token(&mut self, put: bool, len: usize) -> Result<String, String> {
+        pub(super) fn acquire_token(&mut self, put: bool, len: usize) -> Result<String, String> {
             let mut err = [0 as c_char; 512];
             let mut token: *const c_char = std::ptr::null();
             let mut token_len = 0usize;
@@ -241,7 +241,7 @@ mod native {
             String::from_utf8(bytes.to_vec()).map_err(|_| "cuObject token is not UTF-8".into())
         }
 
-        fn release_token(&mut self) -> Result<(), String> {
+        pub(super) fn release_token(&mut self) -> Result<(), String> {
             let mut err = [0 as c_char; 512];
             let rc = unsafe { s3wrk_cuobj_release(self.raw, err.as_mut_ptr(), err.len()) };
             if rc != 0 {
@@ -251,7 +251,7 @@ mod native {
             Ok(())
         }
 
-        fn has_token(&self) -> bool {
+        pub(super) fn has_token(&self) -> bool {
             unsafe { s3wrk_cuobj_has_token(self.raw) != 0 }
         }
     }

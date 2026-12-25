@@ -46,7 +46,11 @@ fn main() {
     }
     if cuobject_feature {
         build_cuobject();
+        // The C++ adapter uses exceptions and std::string. rustc does not
+        // link libstdc++ unless the build script asks for it. Search-path
+        // only is enough for NIXL because nixl-sys already links stdc++.
         link_libstdcxx();
+        println!("cargo:rustc-link-lib=stdc++");
     }
 }
 
