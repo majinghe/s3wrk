@@ -38,6 +38,8 @@ By default the affected worker stops. With `--rdma-backend cuobject --cuobject-s
 
 Text and JSON report `quarantined_windows`, `replacement_windows` and `active_workers_end` (worker slots still usable, not requests in flight). These are phase-wide, including warmup and late completions. For `get --prepare`, any prepare losses are logged on stderr; the final GET starts with surviving windows. A shortened run or reduced worker count is not a full-concurrency result.
 
+Check all three counters: replacement can restore the original worker count after a disruption. Unlike earlier builds, a NIXL worker stops on the first uncertain exchange (including a 503), with no replacement. A cuObject reply header alone no longer permits reuse when the status, byte count or body contradicts it. Do not compare these runs directly with older runs that continued issuing requests.
+
 A RustFS server built with both `nixl` and `cuobject` lets NIXL take precedence. cuObject tests need a server built with `--features cuobject` and `RUSTFS_CUOBJECT_ENABLE=true`. Do not expect a dual-feature NIXL server to honour `x-amz-rdma-token`.
 
 Addressing is path-style. `--host` takes node data IPs (repeat the flag or separate them with commas), not a VIP. Requests round-robin across that list so each transfer is aimed at a node you named.
@@ -243,6 +245,10 @@ For an A/B comparison, use release builds and the same node IPs, client placemen
 ## Summary and exit codes
 
 A finished run prints the transport (`rdma` or `http`), the RDMA backend (`nixl` or `cuobject`, or `-` for HTTP), client id, operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), verify failures, throughput in MiB/s or GiB/s, objects/s, and latency min/mean/p50/p90/p99/p99.9/max. JSON includes `"transport"`, `"client_id"`, and `"rdma_backend"` on RDMA runs. RDMA receipt counters are still printed; they stay at zero for HTTP. HTTP GET adds a `ttfb` block when any response carried a body byte.
+
+The stage histograms in text and JSON cover **successful measured requests only** (`successful_ops`). They cannot show time spent in failed requests. Check `failed_ops` and window losses alongside percentiles. A worker join failure adds one error; the lost worker's local samples cannot be recovered.
+
+`duration_secs` ends at the last worker finish or the measurement deadline, whichever comes first. Unlike earlier builds, count-limited runs exclude final aggregation after workers finish, so short runs can show slightly higher throughput. Per-request `latency` is unchanged.
 
 | Exit | When |
 |---|---|

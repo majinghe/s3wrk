@@ -545,6 +545,12 @@ latency: min {min:.3} ms  mean {mean:.3} ms  p50 {p50:.3} ms  p90 {p90:.3} ms  p
         "active_workers_end: {}  quarantined_windows: {}  replacement_windows: {}\n",
         report.active_workers_end, report.quarantined_windows, report.replacement_windows
     ));
+    if report.response_headers.is_some() {
+        text.push_str(&format!(
+            "stages: successful measured requests only ({})\n",
+            report.successful_ops
+        ));
+    }
     for (name, stage) in [
         ("response_headers", &report.response_headers),
         ("response_drain", &report.response_drain),

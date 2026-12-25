@@ -2119,6 +2119,31 @@ mod tests {
         crate::bench::run(parts, inv).await
     }
 
+    #[cfg(not(all(feature = "nixl", target_os = "linux")))]
+    #[tokio::test]
+    async fn nixl_503_retires_worker_before_the_next_request() {
+        let mock = Arc::new(Mock::failing_puts(64, 0, &[1]));
+        let port = spawn(&mock).await;
+        let inv = rdma_inv(&[port], Op::Put, 64, 2, 1, RdmaBackend::Nixl);
+        let mode = Mode::Rdma {
+            agent_name: "test-agent".into(),
+            metadata_b64: "dGVzdA==".into(),
+        };
+        let (code, returned, report, _) =
+            test_put_phase(&inv, mode, vec![Window::fake_nixl(64)]).await;
+        let puts = object_hits(&mock.hits(), "PUT");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(path_index(&puts[0].path), Some(0));
+        assert!(header(&puts[0], wire::NIXL_BUFFER_HEADER).is_some());
+        assert_eq!(code, 2);
+        assert!(returned.is_empty());
+        assert_eq!((report.failed_ops, report.missing_reply), (1, 1));
+        assert_eq!(report.quarantined_windows, 1);
+        assert_eq!(report.replacement_windows, 0);
+        assert_eq!(report.active_workers_end, 0);
+        assert!(report.response_headers.is_none());
+    }
+
     #[tokio::test]
     async fn spare_replaces_uncertain_window_without_retrying_failed_key() {
         let bad = Arc::new(Mock::failing_puts(64, 0, &[]));
@@ -2142,6 +2167,9 @@ mod tests {
         assert!(json["token_acquire"]["mean_ms"].is_number());
         assert!(json["token_release"]["mean_ms"].is_number());
         assert!(stats::format_text(&report).contains("quarantined_windows: 2"));
+        assert!(
+            stats::format_text(&report).contains("stages: successful measured requests only (1)")
+        );
     }
 
     #[tokio::test]

@@ -41,6 +41,8 @@ enum WindowInner {
         // any Window exists, even if `Engine` is dropped early.
         #[cfg(all(feature = "nixl", target_os = "linux"))]
         _keep: std::sync::Arc<native::Keep>,
+        #[cfg(all(test, not(all(feature = "nixl", target_os = "linux"))))]
+        _backing: Box<[u8]>,
     },
     CuObject(crate::cuobject::HostWindow),
 }
@@ -49,6 +51,20 @@ enum WindowInner {
 unsafe impl Send for Window {}
 
 impl Window {
+    #[cfg(all(test, not(all(feature = "nixl", target_os = "linux"))))]
+    pub(crate) fn fake_nixl(cap: usize) -> Self {
+        let mut backing = vec![0; cap].into_boxed_slice();
+        let ptr = backing.as_mut_ptr();
+        Self {
+            cap,
+            inner: WindowInner::Nixl {
+                addr: ptr as u64,
+                ptr,
+                _backing: backing,
+            },
+        }
+    }
+
     pub fn addr(&self) -> u64 {
         match &self.inner {
             WindowInner::Nixl { addr, .. } => *addr,
