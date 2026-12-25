@@ -9,6 +9,7 @@ use http::{HeaderMap, HeaderValue};
 pub const NIXL_AGENT_HEADER: &str = "x-rustfs-nixl-agent";
 pub const NIXL_METADATA_HEADER: &str = "x-rustfs-nixl-metadata";
 pub const NIXL_BUFFER_HEADER: &str = "x-rustfs-nixl-buffer";
+pub const CUOBJECT_TOKEN_HEADER: &str = "x-amz-rdma-token";
 pub const RDMA_REPLY_HEADER: &str = "x-amz-rdma-reply";
 pub const RDMA_BYTES_TRANSFERRED_HEADER: &str = "x-amz-rdma-bytes-transferred";
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -217,6 +218,7 @@ mod tests {
         assert_eq!(NIXL_AGENT_HEADER, "x-rustfs-nixl-agent");
         assert_eq!(NIXL_METADATA_HEADER, "x-rustfs-nixl-metadata");
         assert_eq!(NIXL_BUFFER_HEADER, "x-rustfs-nixl-buffer");
+        assert_eq!(CUOBJECT_TOKEN_HEADER, "x-amz-rdma-token");
         assert_eq!(RDMA_REPLY_HEADER, "x-amz-rdma-reply");
         assert_eq!(
             RDMA_BYTES_TRANSFERRED_HEADER,

@@ -1,18 +1,20 @@
 # s3wrk
 
-`s3wrk` is a warp-style benchmark for [RustFS](https://github.com/rustfs/rustfs). `--transport rdma` (the default) measures S3-over-RDMA on NIXL/UCX. `--transport http` runs the same client against plain HTTP S3, so the two paths can be compared on the same object sizes, keys, concurrency, and duration.
+`s3wrk` is a warp-style benchmark for [RustFS](https://github.com/rustfs/rustfs). `--transport rdma` (the default) measures S3-over-RDMA. `--rdma-backend nixl` (the default) uses NIXL/UCX. `--rdma-backend cuobject` uses NVIDIA cuObject with host memory. `--transport http` runs the same client against plain HTTP S3, so HTTP, NIXL, and cuObject can be compared on the same object sizes, keys, concurrency, and duration.
 
-`--transport rdma` signs an ordinary S3 request (SigV4, `UNSIGNED-PAYLOAD`) with an empty HTTP body and a registered host buffer. The RustFS server moves the object with NIXL; the HTTP body of a successful transfer stays empty. It never falls back to HTTP. A 2xx response without `x-amz-rdma-reply` is a failed operation.
+`--transport rdma` signs an ordinary S3 request (SigV4, `UNSIGNED-PAYLOAD`) with an empty HTTP body and a registered host buffer. The RustFS server moves the object; the HTTP body of a successful transfer stays empty. It never falls back to HTTP. A 2xx response without `x-amz-rdma-reply` is a failed operation.
 
-This is the RustFS NIXL path, the same one as `rc --data-transport rdma --rdma-backend nixl`. It is not MinIO AIStor. **`warp --rdma` speaks a different protocol and must not be used against this path.**
+This is the RustFS RDMA path, the same one as `rc --data-transport rdma --rdma-backend nixl` or `--rdma-backend cuobject`. It is not MinIO AIStor. **`warp --rdma` speaks a different protocol and must not be used against this path.**
 
-`--transport http` does not initialize NIXL or UCX, and it does not need the `nixl` feature or an RDMA NIC. PUT sends the object bytes in the HTTP body from one pre-allocated buffer. GET reads the response body and counts the transfer only when the length matches the object size. Requests do not carry `x-rustfs-nixl-*` headers and do not require `x-amz-rdma-reply`. Data-path SigV4 still uses `UNSIGNED-PAYLOAD`, so HTTP mode does not add a per-request SHA-256 of the payload.
+`--transport http` does not initialize NIXL, UCX, or cuObject, and it does not need the `nixl` or `cuobject` feature or an RDMA NIC. PUT sends the object bytes in the HTTP body from one pre-allocated buffer. GET reads the response body and counts the transfer only when the length matches the object size. Requests do not carry `x-rustfs-nixl-*` headers and do not require `x-amz-rdma-reply`. Data-path SigV4 still uses `UNSIGNED-PAYLOAD`, so HTTP mode does not add a per-request SHA-256 of the payload.
 
-The wire contract is the one in the RustFS operations guide: [S3-over-RDMA on NIXL/UCX](https://github.com/rustfs/rustfs/blob/main/docs/operations/nixl-s3-over-rdma.md). Buffer registration follows the native client in [rustfs/cli](https://github.com/rustfs/cli) (`docs/rdma-build.md`, `nixl/`).
+The NIXL wire contract is the one in the RustFS operations guide: [S3-over-RDMA on NIXL/UCX](https://github.com/rustfs/rustfs/blob/main/docs/operations/nixl-s3-over-rdma.md). The cuObject contract is [cuObject S3-over-RDMA](https://github.com/rustfs/rustfs/blob/main/docs/operations/cuobject-s3-over-rdma.md). Buffer registration follows the native client in [rustfs/cli](https://github.com/rustfs/cli) (`docs/rdma-build.md`, `nixl/`). Both backends transfer through SDK-managed host memory.
 
 ## What an RDMA request does
 
-This section is `--transport rdma`. Each in-flight operation uses one registered DRAM window. Windows are sized to the next power of two that fits the object, with a 1 MiB minimum and a 64 MiB maximum, and are reused for the whole run. Payloads are generated in memory. No GPU is required.
+This section is `--transport rdma`. Each in-flight operation uses one registered host window. Windows are sized to the next power of two that fits the object, with a 1 MiB minimum and a 64 MiB maximum, and are reused for the whole run. Payloads are generated in memory. No GPU is required.
+
+### NIXL (`--rdma-backend nixl`, the default)
 
 The client sends:
 
@@ -23,6 +25,16 @@ The client sends:
 | `x-rustfs-nixl-buffer` | `dram:0:<address>:<length>` |
 
 A completed transfer responds with `x-amz-rdma-reply` (`200` for a full object, `206` for a range) and `x-amz-rdma-bytes-transferred`, and an empty body. If those reply headers are missing, RustFS silently serves a normal HTTP GET, and an empty-body PUT becomes a 0-byte write. `s3wrk` counts that as a failed operation. It never treats it as success and it never falls back to HTTP.
+
+### cuObject (`--rdma-backend cuobject`)
+
+Each worker maps host memory with mmap and registers it with `cuMemObjGetDescriptor`. Before every PUT or GET the client mints a token with `cuMemObjGetRDMAToken` and sends it as signed `x-amz-rdma-token`. The request does not carry `x-rustfs-nixl-agent`, `x-rustfs-nixl-metadata`, or `x-rustfs-nixl-buffer`. PUT and GET use an empty HTTP body (`Content-Length: 0` on PUT). For PUT, the object length is the token buffer length.
+
+The same receipt rule applies: success needs `x-amz-rdma-reply` and `x-amz-rdma-bytes-transferred`. A 2xx without `x-amz-rdma-reply` is a failed operation, never a successful HTTP fallback.
+
+A token is released, and the window reused, only after a confirmed RDMA receipt or when the request never left the client. A timeout, a missing receipt, or any other uncertain result keeps the token and the registered window until the process exits. That worker stops issuing further transfers.
+
+A RustFS server built with both `nixl` and `cuobject` lets NIXL take precedence. cuObject tests need a server built with `--features cuobject` and `RUSTFS_CUOBJECT_ENABLE=true`. Do not expect a dual-feature NIXL server to honour `x-amz-rdma-token`.
 
 Addressing is path-style. `--host` takes node data IPs (repeat the flag or separate them with commas), not a VIP. Requests round-robin across that list so each transfer is aimed at a node you named.
 
@@ -92,7 +104,26 @@ ulimit -l unlimited
 
 `cargo build` without `--features nixl` compiles a stub that exits 1 before it opens a socket when `--transport rdma` is selected (the default). The same exit is used when the feature is on but `nixl-sys` fell back to its dlopen stub, or when the agent, the UCX backend, or DRAM registration fails. `--transport http` does not open NIXL, so that binary can still run an HTTP benchmark.
 
-`cargo test` does not link NIXL and does not need RDMA hardware. It covers CLI parsing (including `--transport`, the default bucket, the 3000 `--objects` default, `--noclear`, `--cleanup-concurrency`, `--verify`, `--interval`, `--client-id`, `--dedupable`, and `--compressibility`), size and duration parsing, the window size class, payload stamps, SigV4, CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup (including a client-id namespace), reply-header handling, HdrHistogram summaries, interval CSV/JSONL, and `--transport http` against a mock HTTP server (`put`, `get`, `prepare`, `get --prepare`, cleanup, verify, dedup, compressibility, and client id). A put where almost every request is HTTP 503 checks that cleanup deletes only the objects that were stored. Those tests check that HTTP mode does not send `x-rustfs-nixl-*`. RDMA still treats a missing `x-amz-rdma-reply` as a failure. Payload checks for RDMA use the same stamp and compare functions as HTTP; the registered-window path is not exercised without NIXL.
+## Build cuObject on Linux
+
+`--rdma-backend cuobject` needs the NVIDIA cuObject **client** SDK (`libcuobjclient`, not the server library `libcuobjserver`), cuFile, libibverbs headers, and CUDA headers. CUDA headers do not mean a GPU is required: this client registers host memory. Set `CUOBJCLIENT_ROOT` to the SDK prefix and `CUDA_HOME` to the CUDA toolkit. At runtime `libcuobjclient`, `libcufile`, and the RDMA plugin must be on the library path. Set `CUOBJ_ENV_PATH_JSON` to the NVIDIA client configuration that selects the application RDMA device.
+
+```bash
+export CUDA_HOME=/usr/local/cuda
+export CUOBJCLIENT_ROOT=/usr/local/cuda
+export CUOBJ_ENV_PATH_JSON=/etc/cufile.json
+ulimit -l unlimited
+
+./scripts/build-cuobject.sh --release
+# binary: target/release/s3wrk
+./target/release/s3wrk put --rdma-backend cuobject --host "$HOSTS" \
+  --access-key "$AWS_ACCESS_KEY_ID" --secret-key "$AWS_SECRET_ACCESS_KEY" \
+  --obj.size 4MiB --concurrent 64 --duration 60s
+```
+
+`scripts/build-cuobject.sh` sets `CUOBJECT_NO_STUBS_FALLBACK=1` and builds with `--features cuobject`. A missing `cuobjclient.h`, CUDA header, `verbs.h`, `libcuobjclient`, or `libcufile` fails compilation. The default `cargo build` and `scripts/build.sh` stay on the NIXL feature set (or the stub). A binary without `--features cuobject` exits 1 before it opens a socket when `--rdma-backend cuobject` is selected.
+
+`cargo test` does not link NIXL or the cuObject SDK and does not need RDMA hardware. It covers CLI parsing (including `--transport`, `--rdma-backend`, the default bucket, the 3000 `--objects` default, `--noclear`, `--cleanup-concurrency`, `--verify`, `--interval`, `--client-id`, `--dedupable`, and `--compressibility`), size and duration parsing, the window size class, payload stamps, SigV4 (including a signed `x-amz-rdma-token`), CreateBucket response handling, ListObjectsV2 and DeleteObjects XML, concurrent cleanup (including a client-id namespace), reply-header handling, HdrHistogram summaries, interval CSV/JSONL, `--transport http` against a mock HTTP server (`put`, `get`, `prepare`, `get --prepare`, cleanup, verify, dedup, compressibility, and client id), and `--rdma-backend cuobject` against a mock that returns RDMA receipts. A put where almost every request is HTTP 503 checks that cleanup deletes only the objects that were stored. Those tests check that HTTP mode does not send `x-rustfs-nixl-*`, and that cuObject requests carry `x-amz-rdma-token` and omit the NIXL descriptor headers. RDMA still treats a missing `x-amz-rdma-reply` as a failure. Payload checks for RDMA use the same stamp and compare functions as HTTP; the real NIXL and cuObject registration paths are not exercised without those libraries.
 
 Set `UCX_NET_DEVICES` when the client should pin a rail. `UCX_TLS=tcp,self` is the software loopback the RustFS docs use on a machine without an RDMA NIC; `s3wrk` still requires a real NIXL build for that.
 
@@ -171,7 +202,7 @@ Keys are `{prefix}/{size}/{client-id}/{index:016}` (`--prefix` defaults to `s3wr
 
 `--client-id legacy` restores `{prefix}/{size}/{index:016}`. Two processes using `legacy` (or the same explicit id) still overwrite and delete each other's objects. That layout is the one older s3wrk builds used.
 
-`--transport` is `rdma` or `http` (default `rdma`). It is accepted before the subcommand and on `put`, `get`, and `prepare`. `--warmup` runs unmeasured traffic before the timed/counted window starts (for example `--warmup 5s`). `--nixl-workers` (default `1`) and `--pthr-delay-us` (default `0`) tune the NIXL/UCX agent on RDMA runs. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
+`--transport` is `rdma` or `http` (default `rdma`). `--rdma-backend` is `nixl` or `cuobject` (default `nixl`). Both flags are accepted before the subcommand and on `put`, `get`, and `prepare`. `--warmup` runs unmeasured traffic before the timed/counted window starts (for example `--warmup 5s`). `--nixl-workers` (default `1`) and `--pthr-delay-us` (default `0`) tune the NIXL/UCX agent on NIXL RDMA runs. `--tls` uses HTTPS for hosts that do not already include a scheme. `--insecure` skips certificate checks. `--region` defaults to `us-east-1`. `--json` prints the summary as JSON before cleanup. `--noclear` skips the deletion after `put` and `get`. `--cleanup-concurrency` defaults to 32. `--bucket` may be omitted; it defaults to `s3wrk-rustfs-bench`.
 
 A missing receipt on PUT may already have stored a 0-byte object. Cleanup removes keys under this run's prefix after `put` and `get`. With the generated or explicit client id that prefix is `{prefix}/{size}/{client-id}/`. With `--client-id legacy` it is still `{prefix}/{size}/`. Do not point a legacy run at a bucket whose other keys share that prefix, unless `--noclear` is set.
 
@@ -199,12 +230,12 @@ Latency is a per-worker HdrHistogram (1 ns to 1 hour, 3 significant figures), me
 
 ## Summary and exit codes
 
-A finished run prints the transport (`rdma` or `http`), client id, operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), verify failures, throughput in MiB/s or GiB/s, objects/s, and latency min/mean/p50/p90/p99/p99.9/max. JSON includes `"transport"` and `"client_id"`. RDMA receipt counters are still printed; they stay at zero for HTTP. HTTP GET adds a `ttfb` block when any response carried a body byte.
+A finished run prints the transport (`rdma` or `http`), the RDMA backend (`nixl` or `cuobject`, or `-` for HTTP), client id, operation, object size, concurrency, measured duration, successful operations, failed operations (including missing-reply failures on RDMA), verify failures, throughput in MiB/s or GiB/s, objects/s, and latency min/mean/p50/p90/p99/p99.9/max. JSON includes `"transport"`, `"client_id"`, and `"rdma_backend"` on RDMA runs. RDMA receipt counters are still printed; they stay at zero for HTTP. HTTP GET adds a `ttfb` block when any response carried a body byte.
 
 | Exit | When |
 |---|---|
 | 0 | RDMA: at least one operation succeeded with an RDMA receipt, no 2xx omitted `x-amz-rdma-reply`, and no payload verification failed. HTTP: at least one transfer succeeded and no payload verification failed. Individual transport failures are still counted in the summary. |
-| 1 | Usage error, stub build or NIXL init failure (`--transport rdma` only), or the bucket could not be created. No benchmark traffic was sent. |
+| 1 | Usage error, stub build or NIXL/cuObject init failure (`--transport rdma` only), or the bucket could not be created. No benchmark traffic was sent. |
 | 2 | RDMA: the run finished with no successful operation, no RDMA receipt, any 2xx response omitted `x-amz-rdma-reply`, or any `--verify` mismatch. HTTP: the run finished with no successful transfer, or any `--verify` mismatch. HTTP does not use the receipt rule. |
 
 ## Tests

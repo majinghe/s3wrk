@@ -6,11 +6,17 @@
 //! registered host buffer. The server moves the bytes. A response without
 //! `x-amz-rdma-reply` is a failed operation, never a successful HTTP transfer.
 //!
+//! `--rdma-backend cuobject` uses the same empty-body RDMA receipt contract
+//! with a signed `x-amz-rdma-token` and SDK-managed host memory. It does not
+//! send NIXL descriptor headers.
+//!
 //! `--transport http` runs the same benchmark with the object bytes in the
-//! HTTP body. It does not initialize NIXL and does not require RDMA hardware.
+//! HTTP body. It does not initialize NIXL or cuObject and does not require
+//! RDMA hardware.
 
 pub mod bench;
 pub mod cli;
+pub mod cuobject;
 pub mod engine;
 pub mod s3api;
 pub mod sigv4;

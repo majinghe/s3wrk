@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "Benchmark RustFS S3-over-RDMA on NIXL/UCX"
+description = "Benchmark RustFS S3-over-RDMA on NIXL/UCX or NVIDIA cuObject"
 readme = "README.md"
 repository = "https://github.com/majinghe/s3wrk"
 publish = false
@@ -37,6 +37,8 @@ nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b
 [features]
 default = []
 nixl = ["dep:nixl-sys", "dep:libc"]
+# NVIDIA cuObject client SDK. Host memory only; CUDA headers do not require a GPU.
+cuobject = []
 
 # Debian package built by .github/workflows/release.yml (`cargo deb`).
 # An empty revision omits the `-1` suffix so the file is s3wrk_<version>_amd64.deb.
@@ -47,7 +49,7 @@ revision = ""
 section = "utils"
 priority = "optional"
 depends = "$auto"
-extended-description = "Benchmark client for RustFS. Release builds use the default feature set: --transport http runs against plain HTTP S3, and --transport rdma exits before opening a socket until the binary is rebuilt with scripts/build.sh against a local NIXL 1.5.2 and UCX install."
+extended-description = "Benchmark client for RustFS. Release builds use the default feature set: --transport http runs against plain HTTP S3, and --transport rdma exits before opening a socket until the binary is rebuilt with scripts/build.sh against a local NIXL 1.5.2 and UCX install, or scripts/build-cuobject.sh against the NVIDIA cuObject client SDK."
 assets = [
     ["target/release/s3wrk", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/s3wrk/README.md", "644"],
